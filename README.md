@@ -1,6 +1,6 @@
 # fnd — 多线程目录遍历引擎
 
-本仓库是多线程目录遍历引擎的 C 语言实现（当前版本 0.3.0；变更见 `CHANGELOG.md`）。
+本仓库是多线程目录遍历引擎的 C 语言实现（当前版本 0.4.0；变更见 `CHANGELOG.md`）。
 目标是在 Linux 上提供比 `fd` / `find` 更低系统调用开销、更优并行调度的目录遍历能力，同时保持
 与两者良好的命令行兼容性。
 
@@ -74,7 +74,7 @@ fnd --mode=fd [OPTIONS] [PATTERN] [PATH]...
 - `-i/--ignore-case`、`-s/--case-sensitive`
 - `-L/--follow`：跟随符号链接（按祖先目录链检测环，语义对齐 find）
 - `-a/--absolute-path`、`-0/--print0`（显式 `-c always` 时 `-0` 仍保留颜色）
-- `-j/--threads`（实际 worker 数不超过可用 CPU 数，避免超订回退）、`-c/--color auto|always|never`（颜色样式支持 `LS_COLORS`，默认与 fd 10.5 对齐）
+- `-j/--threads`（默认自动使用可用逻辑 CPU 数并受 CPU 亲和性掩码约束，显式值不超过可用 CPU 数）、`-c/--color auto|always|never`（颜色样式支持 `LS_COLORS`，默认与 fd 10.5 对齐）
 - `-S/--size`：如 `+10k`、`-1M`、`0b`（`+` / `-` 为包含边界的 `>=` / `<=`，仅过滤非目录项，
   对齐 fd 语义）
 - `--changed-within` / `--changed-before`：如 `10m`、`2h`、`1d`
@@ -272,14 +272,25 @@ DEB 通过 `dpkg-shlibdeps` 生成动态库依赖（`libc6`、`libjemalloc2`、`
 
 `dist/` 与 `*.deb`/`*.rpm` 已加入 `.gitignore`，属于本地构建产物或 GitHub Releases 附件，
 不随源码仓库提交。CPack 流程已在 0.2.0 验证过（`dist/fnd_0.2.0_amd64.deb`、
-`dist/fnd-0.2.0-1.x86_64.rpm`）；0.3.0 可按同样方式生成并用 `dpkg-deb -c` / `rpm -qpl`
+`dist/fnd-0.2.0-1.x86_64.rpm`）；0.4.0 可按同样方式生成并用 `dpkg-deb -c` / `rpm -qpl`
 核对文件清单与 staging 安装一致。
 
 GitHub Release 自动打包由 `.github/workflows/release.yml` 处理：推送版本 tag（例如
-`v0.3.0`）时，工作流会校验 tag 与 CMakeLists.txt 中的项目版本一致，编译并运行测试，
+`v0.4.0`）时，工作流会校验 tag 与 CMakeLists.txt 中的项目版本一致，编译并运行测试，
 再通过 CPack 生成 DEB/RPM 附加到该 tag 的 GitHub Release：
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.4.0
+git push origin v0.4.0
 ```
+
+也可以为已存在的 tag 手动触发打包（适合 tag 先于工作流推送、或需要重新生成产物的情况）：
+在 GitHub Actions 页面选择 `Release` 工作流点击 `Run workflow` 并填写 tag（如 `v0.4.0`），
+或使用 GitHub CLI：
+
+```bash
+gh workflow run release.yml -f tag=v0.4.0
+```
+
+工作流会 checkout 指定 tag、校验 CMake 项目版本、重新构建/测试，然后将 DEB/RPM 上传为
+工作流 artifact，并附加到该 tag 对应的 GitHub Release。

@@ -1,4 +1,4 @@
-.TH FND 1 "2026-12-18" "fnd 0.3.0" "User Commands"
+.TH FND 1 "2026-12-18" "fnd 0.4.0" "User Commands"
 .SH NAME
 fnd \- multithreaded fd/find-compatible directory traversal engine
 .SH SYNOPSIS
@@ -73,8 +73,8 @@ Case-sensitive matching.
 Terminate output with NUL.
 .TP
 .BR -j ", " --threads " " \fIN\fR
-Worker thread count (default: physical cores, capped at the number of
-available CPUs / CPU affinity mask to avoid oversubscription).
+Worker thread count (default: available logical CPUs, respecting the CPU
+affinity mask).
 .TP
 .BR -c ", " --color " " \fIWHEN\fR
 Color mode: auto, always, never.

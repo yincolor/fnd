@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to package (e.g. v0.4.0)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -12,8 +18,33 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Resolve tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          case "$tag" in
+            v*) ;;
+            *)
+              echo "::error::Tag must start with 'v': '$tag'" >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag: $tag (version ${tag#v})"
+
+      - name: Checkout tag
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
 
       - name: Install build and packaging dependencies
         run: |
@@ -30,13 +61,15 @@ jobs:
             python3
 
       - name: Verify tag matches project version
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          TAG_VERSION: ${{ steps.tag.outputs.version }}
         run: |
           version="$(sed -n 's/^project(fnd VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)"
-          tag="${GITHUB_REF_NAME#v}"
           echo "project version: $version"
-          echo "tag version:     $tag"
-          if [ -z "$version" ] || [ "$version" != "$tag" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match CMakeLists project version $version" >&2
+          echo "tag version:     $TAG_VERSION"
+          if [ -z "$version" ] || [ "$version" != "$TAG_VERSION" ]; then
+            echo "::error::Tag $TAG does not match CMakeLists project version $version" >&2
             exit 1
           fi
 
@@ -56,9 +89,18 @@ jobs:
           cpack -G RPM
           ls -lh ./*.deb ./*.rpm
 
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fnd-packages-${{ steps.tag.outputs.tag }}
+          path: |
+            build/*.deb
+            build/*.rpm
+
       - name: Create or update GitHub Release with packages
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.tag.outputs.tag }}
           files: |
             build/*.deb
             build/*.rpm

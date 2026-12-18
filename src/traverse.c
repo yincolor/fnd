@@ -2150,7 +2150,7 @@ int traverse_run(const struct options *opt) {
     ctx.now_sec = now_realtime_ns() / 1000000000ull;
     uint64_t t0 = now_monotonic_ns();
 
-    int nthreads = opt->threads > 0 ? opt->threads : physical_cores();
+    int nthreads = opt->threads > 0 ? opt->threads : available_cpus();
     if (nthreads < 1)
         nthreads = 1;
     int max_workers = available_cpus();

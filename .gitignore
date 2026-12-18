@@ -4,6 +4,8 @@ build-*/
 dist/
 *.deb
 *.rpm
+.venv/
+tmp/
 
 # Local reference fd binary (pass --fd PATH or install fd instead)
 bench/fd/

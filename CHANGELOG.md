@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## v0.4.0（默认线程性能修复与 Release 打包流程补全）
+
+- **默认线程数改为可用逻辑 CPU 数**：`traverse.c` 自动线程数从 `physical_cores()` 改为
+  `available_cpus()`（受 `sched_getaffinity` CPU 掩码约束），充分利用 SMT/超线程；显式
+  `-j/--threads` 仍可覆盖，且继续封顶到可用 CPU 数。实测 6C12T 环境查找 87 万文件从约
+  650ms 降至约 470ms，快于 fd 约 18%。README、man page 与字段注释已同步。
+- **Release 工作流支持手动触发**：`.github/workflows/release.yml` 新增 `workflow_dispatch`
+  输入 `tag`，可对已存在 tag（如 `v0.4.0`）手动运行并生成 DEB/RPM，上传 artifact 并附加到
+  GitHub Release；推送 `v*` tag 的自动触发方式保持不变，并显式 checkout 指定 tag。
+- 新增 `bench/bench_02.py`：对比 fd / fnd / find 在真实目录树上的文件与目录查找速度，
+  输出结果数量、最快耗时与平均耗时。
+- 版本号升至 0.4.0（CMake、`FND_VERSION`、man page 与 README）；`.gitignore` 忽略
+  `.venv/` 与 `tmp/`。
+
 ## v0.3.0（CLI 模式破坏性修复与 find 模式吸收 fd 能力）
 
 ### 破坏性变更
