@@ -1,0 +1,255 @@
+# fnd — 多线程目录遍历引擎
+
+本仓库是多线程目录遍历引擎的 C 语言实现（当前版本 0.2.0；P3 后续改进见 `CHANGELOG.md`）。
+目标是在 Linux 上提供比 `fd` / `find` 更低系统调用开销、更优并行调度的目录遍历能力，同时保持
+与两者良好的命令行兼容性。
+
+许可证：AGPL-3.0（见 `LICENSE`，GNU Affero General Public License v3）。
+
+## 依赖与构建
+
+依赖：
+
+- CMake >= 3.16、C 编译器（C11 / gnu11，已在 GCC 14 验证）
+- `liburing`（开发包，提供 `liburing.h` 与 `liburing` 库）
+- `PCRE2`（`libpcre2-8`，用于正则与 JIT）
+- `jemalloc`（链接 `libjemalloc`，接管全局分配器；自建 arena 为后续优化项）
+- `pthreads`
+
+构建与测试：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+默认启用运行时分派的 SIMD 字面量预过滤（x86-64 AVX2，自动检测 CPU，自带标量回退）；
+可用 `-DFND_SIMD=OFF` 编译关闭，或运行时用 `FND_SIMD=0` 强制标量路径做差分对比。
+
+Sanitizer / TSan 构建：
+
+```bash
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DFND_ASAN=ON
+cmake --build build-asan -j
+ctest --test-dir build-asan --output-on-failure
+
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DFND_TSAN=ON
+cmake --build build-tsan -j
+ctest --test-dir build-tsan --output-on-failure
+```
+
+CI（`.github/workflows/ci.yml`）在 Ubuntu 上运行 Release、ASan/UBSan、TSan 三套矩阵、
+benchmark 冒烟、安装 staging 与 completion 语法检查、DEB/RPM 打包产物检查；
+`schedule`/`workflow_dispatch` 触发的 nightly 任务额外运行基线观测、随机种子差分轮次及
+ASan/TSan 长时压力；真实测试目录基准需手动通过 `--test-files-dir DIR` 指定（仓库不包含
+测试归档或测试目录）。
+
+## 使用方式
+
+`fnd` 支持两种调用风格，并根据参数自动选择模式：
+
+### 1. fd 兼容模式（默认）
+
+当参数中没有 find 专属谓词（如 `-name`、`-type`、`-maxdepth`、`-size`、`-not` 等）时，
+按 fd 风格解析：
+
+```bash
+fnd [OPTIONS] [PATTERN] [PATH]...
+```
+
+- `PATTERN` 默认为正则（PCRE2 JIT，智能大小写），匹配文件名；`-p/--full-path` 匹配完整路径
+- `-g/--glob`：glob 模式；`-F/--fixed-strings`：字面量子串
+- `-e/--extension`：按扩展名过滤（大小写不敏感，可重复）
+- `-E/--exclude GLOB`：排除路径（目录会整棵剪枝）
+- `-t/--type`：`f d l x e s p b c`
+- `-d/--max-depth`、`--min-depth`
+- `-H/--hidden`、`-I/--no-ignore`、`-u/--unrestricted`
+- `-i/--ignore-case`、`-s/--case-sensitive`
+- `-L/--follow`：跟随符号链接（按祖先目录链检测环，语义对齐 find）
+- `-a/--absolute-path`、`-0/--print0`（显式 `-c always` 时 `-0` 仍保留颜色）
+- `-j/--threads`（实际 worker 数不超过可用 CPU 数，避免超订回退）、`-c/--color auto|always|never`（颜色样式支持 `LS_COLORS`，默认与 fd 10.5 对齐）
+- `-S/--size`：如 `+10k`、`-1M`、`0b`（`+` / `-` 为包含边界的 `>=` / `<=`，仅过滤非目录项，
+  对齐 fd 语义）
+- `--changed-within` / `--changed-before`：如 `10m`、`2h`、`1d`
+- `--max-results`、`--no-require-git`、`--no-ignore-parent`、`--ignore-file PATH`、
+  `--no-global-ignore-file`、`-q/--quiet`、`--stats`
+- `-x/--exec`、`-X/--exec-batch`、`--batch-size`、`--one-file-system`、`--prune`、
+  `--owner`、`--and`、`--strip-cwd-prefix`（显式传 PATH 时与其冲突并报错，对齐 fd）
+- `--format TEMPLATE`：支持 `{}`、`{/}`、`{//}`、`{/.}`、`{{`/`}}` 转义（fd 10.5 语义）
+- `-l/--list-details`：输出类 `ls -l` 的权限/链接数/属主/属组/大小/时间/路径（内部实现，
+  不依赖外部 `ls`，日期格式按本地化 `strftime`）
+- `--hyperlink[=auto|always|never]` / `--hyperlinks[=...]`：OSC 8 文件超链接，默认 never；
+  `auto` 仅在启用颜色时输出
+- `--changed-within/before` 支持时长（`2weeks`、`35min` 等）与绝对时间（`YYYY-MM-DD HH:MM:SS`、
+  `@epoch`），并支持 `--changed-after/newer`、`--changed-older-than/older` 别名
+
+fd 兼容细节：
+
+- 默认忽略隐藏项，并遵守 `.gitignore`（git 仓库内，除非 `--no-require-git`）、`.ignore`、
+  `.fdignore`、`.git/info/exclude`、父目录忽略文件、全局 gitignore 及 `--ignore-file`；
+  `.git` 可以是目录或文件（worktree/submodule）；嵌套仓库内层忽略外层 `.gitignore`，
+  但外层 `.ignore`/`.fdignore` 仍生效（`require_git=true` 时）
+- 输出目录默认带尾部 `/`
+- 隐式根 `.` 时输出不带 `./` 前缀；显式传入 `.` 或使用 `-0` 时保留 `./`（与 fd 10.5 一致）
+- `--full-path` 匹配路径包含 `./` 前缀（隐式根时）或按显式根的显示路径，与 fd 一致
+- 颜色转义逐字节对齐 fd 10.5，支持规则颜色、setuid/setgid/sticky/other-writable 及 `LS_COLORS`
+- 遇到无法访问的根/目录时报告到 stderr 并返回非零退出码（find 风格；fd 对不可读既有根会静默返回 0）
+- 路径超过 `PATH_MAX` 的深层目录通过目录 fd 链 `openat` 遍历，输出与条件匹配继续使用动态长路径字符串
+- 管道关闭（EPIPE）：fd 模式忽略 SIGPIPE、立即停止遍历并返回 1；find 模式保留默认 SIGPIPE
+  行为（由信号终止，shell 状态 141），与 GNU find 一致
+
+### 2. find 兼容模式
+
+当出现 find 风格谓词时自动启用 find 语义（默认包含隐藏项、不读取忽略文件，并输出起始根自身）：
+
+```bash
+fnd [PATH]... EXPRESSION
+```
+
+支持的谓词：
+
+- `-name`、`-iname`、`-path`、`-ipath`
+- `-type f|d|l|p|s|b|c`（支持逗号列表）
+- `-size`（find 语法 `[+-]N[cwbkMG]`，默认 512 字节块，按 find 的向上取整规则）
+- `-mtime`、`-mmin`、`-perm`（八进制及 `u+x` 等常见符号模式）、`-empty`
+- `-not` / `!`、`-a` / `-and`、`-o` / `-or`、括号分组
+- `-maxdepth`、`-mindepth`、`-regex` / `-iregex`（PCRE2）
+- `-L`（跟随全部符号链接）、`-H`（仅跟随命令行根符号链接）、`-P`
+- `-newer FILE`、`-newermt DATE` 及 `-newerXY`（X/Y 为 `a/c/m/B/t` 中适用组合，
+  参考时间字段支持 atime/ctime/mtime/birth time）
+- `-links`、`-inum`、`-samefile`、`-xdev`/`-mount`、`-files0-from`
+- `-empty`、`-perm`、`-mtime`、`-mmin`、`-owner`/`-group` 等属性谓词
+- `-print`、`-print0`、`-printf`、`-ls`、`-delete`、`-quit`
+- `-fprint FILE`、`-fprint0 FILE`、`-fprintf FILE FMT`
+- `-exec ... ;|+`、`-execdir ... ;|+`（`+` 按目录合并批处理）
+- `-depth`：严格后序求值；目录条目及根目录延迟到所有子项处理完成后按深度降序求值，
+  与 GNU find 的 `-depth -empty` / `-depth -delete` 语义一致
+- `-prune`（`-depth` 下按 GNU find 语义不剪枝）
+
+示例：
+
+```bash
+fnd -name '*.c' -not -name 'test_*'
+fnd \( -name '*.c' -o -name '*.h' \) -type f -size +1k
+fnd -L -type f /tmp/project
+fnd . -name '*.log' -fprintf /tmp/logs.txt '%p %s\n'
+fnd . -depth -empty -delete
+fnd . -name '*.c' -execdir grep -l TODO {} +
+```
+
+## 架构与实现对应关系
+
+| 设计文档章节 | 实现位置 | 说明 |
+|---|---|---|
+| 批量 `getdents64` + 自适应缓冲 | `src/traverse.c` | 每线程目录项缓冲按需从 8 KiB 起步、大目录增长到 512 KiB，延迟分配；直接解析 `linux_dirent64`；超长路径切换目录 fd 链 |
+| `d_type` 优先 | `src/traverse.c` | `DT_UNKNOWN` 时才回退 `statx`；纯名称匹配不触发 stat |
+| 工作窃取 | `src/queue.c`、`src/traverse.c` | 每线程 Chase-Lev 双端队列（原子指针槽位 + 堆分配工作项），本地 LIFO、按任务量自适应批量（8/16/32）从队首窃取；保留底部槽位以保证并发 pop/steal 安全 |
+| 任务调度与结束检测 | `src/traverse.c` | 原子 `outstanding` 任务计数 + `wake_gen`/`sleepers` 条件变量精确唤醒（仅在休眠时 signal、归零/停止时 broadcast，替代每任务加锁广播与 100 µs 轮询）；worker 0 在调用线程运行、helper 线程按需延迟创建，worker 数封顶可用 CPU；支持 `--max-results` 与 `SIGINT/SIGTERM` 优雅取消并释放队列/忽略规则/fd，返回 `128+signal` |
+| 大目录批次流水线 | `src/traverse.c` | 单线程顺序 `getdents64` 扫描（避免同一目录并行 getdents 的目录锁竞争），将条目按 `FND_SHARD_CHUNK` 上限（内部上限 4096 项/批）复制为 batch 任务分发给其他 worker 并行匹配/statx/输出；小目录保持内联路径，不增加复制开销 |
+| 忽略规则与剪枝 | `src/ignore.c` | 分层规则集（引用计数共享父链），支持 `!` 反选、锚定、目录限定、`**`、嵌套覆盖；目录忽略即整棵剪枝；`.gitignore` 默认要求 git 仓库 |
+| 匹配引擎 | `src/fastscan.c`、`src/glob.c`、`src/regex.c`、`src/expr.c` | 扩展名集合快路；glob 编译为 EXACT/PREFIX/SUFFIX/CONTAINS 快路，复杂模式走通用匹配器；字面量匹配走 `memchr`/`memmem` 与运行时 AVX2 大小写不敏感快路（标量 fallback）；正则使用 PCRE2 JIT，并在安全时用保守提取的必须字面量做预过滤；表达式 AND 子节点按代价排序短路 |
+| 属性条件与批量 statx | `src/expr.c`、`src/uring.c` | 当条件需要属性时，对一批 `getdents64` 结果批量提交 `IORING_OP_STATX`；每线程独立 ring（默认深度 64，可用 `FND_URING_DEPTH` 调整 4~4096）；启动探测，`EINVAL/EOPNOTSUPP/EPERM/ENOSYS` 无损降级同步 `statx`，失败时排空已提交 CQE 后销毁 ring；`FND_NO_URING=1` 强制同步路径 |
+| 输出管线 | `src/output.c` | 每线程延迟分配 256 KiB 缓冲，批量加锁 `write(2)`；支持 `-0`、fd 颜色/`LS_COLORS`、`--format`、`--list-details`、OSC 8 超链接；写失败 EPIPE 立即置停止标志 |
+| 资源与分配 | `CMakeLists.txt` | 链接 jemalloc；工作队列/路径/输出缓冲延迟分配并按需增长，减少空目录与小目录启动成本；统计计数线程本地累加后汇总 |
+| 诊断统计 | `src/traverse.c` | `--stats` 或 `FND_STATS=1` 输出 getdents/statx/uring/剪枝/阶段耗时/线程利用率到 stderr |
+
+### 与设计草案的工程取舍
+
+- **单大目录并行**：实测 tmpfs 上多线程对同一目录并发 `getdents64` 会因目录锁竞争退化，
+  因此采用“单扫描者 + batch worker 流水线”：扫描线程只负责顺序读取并复制批次，匹配/statx/
+  输出在多个 worker 并行；5 万文件 all 场景仍有固定扫描串行下限，但消除了重复扫描与
+  任务发布延迟，且小目录走内联路径避免回退。
+- **符号链接环检测**：按祖先目录 `(dev, ino)` 链检测，与 `find -L` 一致（不同路径指向同一目录
+  会分别遍历）；不使用全局去重表，避免偏离 find 语义。
+- **正则引擎**：当前统一使用 PCRE2 JIT（find 风格的 `-regex` 会包装为整串匹配）；设计中的自建
+  Thompson NFA/DFA 线性时间后端列为暂缓项（P3-16）。
+- **依赖策略**：继续使用系统 `liburing`、`PCRE2`、`jemalloc`；自建分配器/arena、自建 DFA 正则后端、
+  IO 压力背压列入暂缓项，不在当前阶段实施。
+- **io_uring openat 评估**：子目录 `openat` 已按 worker 并行且开销占比低；批量预打开会提前占用
+  大量 fd 并增加 EMFILE 风险，当前不实现批量 openat，也不使用 `IORING_OP_GETDENTS`。
+- **P1/P3 性能优化**：忽略文件按目录项按需探测并延迟到首次出现目录项时准备（空目录不探测祖先）；
+  路径拼接复用长度；正则线程上下文延迟初始化并增加安全字面量预过滤；`-S` 符号链接按目标
+  大小/目标类型批量 statx；完整路径 glob 保留 `*` 不跨 `/` 语义而 find `-path` 保持 fnmatch
+  语义；`FND_SHARD_CHUNK` 用于大目录 batch 粒度/阈值；工作窃取按任务量自适应批量并按单项
+  top-CAS 安全抢占；调度唤醒仅在休眠时 signal/归零时 broadcast，worker 数不超过可用 CPU。
+- **兼容性优先级**：以 GNU find 语义为优先，fd 选项作为补充；find 模式保留默认 SIGPIPE，
+  fd 模式将 EPIPE 转为立即停止并返回 1。
+- **后续路线图**：见 `TODO.md`；P3-16（自建依赖方向）继续暂缓。
+
+## 测试与基准
+
+测试：
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+- `tests/test_unit.c`：glob、PCRE2、正则字面量预过滤、fastscan SIMD/标量差分、表达式、忽略规则、
+  无锁队列单线程与多线程窃取测试，以及路径工具测试
+- `tests/test_integration.py`：自动生成目录树，与仓库内 `bench/fd/.../fd 10.5.2`、系统 `find`
+  做结果集对比；测试固定使用仓库内 fd，若其缺失、不可执行或运行失败则测试直接失败（不回退
+  系统 fd）；
+  覆盖隐藏/忽略/反选/锚定/目录限定、fd 与 find 两套 CLI 语义、`-0`、`-L` 环检测、
+  分片、io_uring 与同步回退一致性、纯名称匹配零 stat、max-results、错误选项，
+  以及 `FND_SIMD=0` 与默认 SIMD 的 glob/regex 输出等价、非 UTF-8、超 PATH_MAX 长路径、不可读目录退出码、`-P/-H/-L` 根符号链接、
+  颜色/LS_COLORS 逐字节对齐、忽略规则边界/嵌套仓库/全局忽略、分片与并发压力、
+  `--max-results` 与 `SIGINT` 取消、固定随机种子目录树差分、随机 fuzz/属性冒烟等测试
+
+基准详见 `bench/README.md`（包含基线刷新、手动 `--test-files-dir` 测试目录、启动延迟、冷/热缓存、I/O 背压、
+过滤/动作矩阵、系统指标与回归门禁用法）：
+
+```bash
+python3 bench/bench.py --quick
+python3 bench/bench.py --threads-list 1,2,4,8 --files 100000
+python3 bench/bench.py --workloads test-files --test-files-dir /path/to/extracted_dir
+python3 bench/bench.py --workloads startup --runs 15 --threads-list 1,4
+python3 bench/bench.py --workloads io --sinks null,file,pipe,slow
+python3 bench/bench.py --workloads filters --threads-list 1,4 --metrics
+python3 bench/bench.py --threads-list 1,2,4 --cache both
+python3 bench/bench.py --data-dir /mnt/nvme/fnd-bench --threads-list 1,2,4,8
+python3 bench/bench.py --files 5000 --runs 3 --threads-list 1,2,4 \
+  --workloads single,breadth,deep,ignore,startup \
+  --save-baseline bench/baseline_small.json
+python3 bench/bench.py --files 5000 --runs 3 --threads-list 1,2,4 \
+  --workloads single,breadth,deep,ignore,startup \
+  --check-baseline bench/baseline_small.json --regression-threshold 0.30
+```
+
+基准脚本校验 fnd 与 fd/find 的结果数量及完整输出集合（排序哈希/集合差分），测试数据集覆盖
+单目录、宽树、深树、忽略压力、启动延迟、I/O sink、过滤/动作矩阵，以及手动指定的真实测试目录；
+记录 min/p50/p95 耗时、内部阶段统计、可选 rusage/RSS/page faults/context switches/CPU-wall/
+最大 open fd，以及 `strace/perf` 可用时的调用计数。冷缓存无 `drop_caches` 权限时降级为
+`fadvise(DONTNEED)`，不保证回收 dentry；存储介质矩阵需在目标机器用相同参数单独生成基线。
+
+本机（4 vCPU VM、tmpfs 热缓存）5 万文件单目录 all 场景的 P3 优化前后对比（`bench` 多次中位数）：
+优化前 t1≈18.6ms / t4≈23.1ms（t4 慢于 t1）；优化后 t1≈20–22ms、t2≈17ms、t4≈19ms，
+消除了 t4 回退并让 t2/t4 在无缓存抖动的多轮测试中稳定快于 t1，同时空目录 `-j4` 不再创建
+helper 线程（与 `-j1` 接近，约 4–5ms，主要剩余成本是动态库加载/启动）。单大目录受 tmpfs
+上 `getdents64` 单目录串行下限影响，t4 无法线性加速；真实 NVMe/HDD 与冷缓存数据需在目标
+存储上按 `bench/README.md` 复测（当前环境无 sudo/drop_caches、无 NVMe，且未安装 strace/perf）。
+
+## 安装与打包
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+DESTDIR=/tmp/fnd-stage cmake --install build --prefix /usr
+
+# 生成 TGZ/DEB/RPM（RPM 需要 rpmbuild/rpm）
+cd build
+cpack -G DEB
+cpack -G RPM
+```
+
+安装文件：`/usr/bin/fnd`、`/usr/share/man/man1/fnd.1`、bash completion
+`/usr/share/bash-completion/completions/fnd`、zsh `_fnd`
+(`/usr/share/zsh/site-functions`)、fish `/usr/share/fish/vendor_completions.d/fnd.fish`、
+文档 `/usr/share/doc/fnd/{README.md,MIGRATION.md,LICENSE,bench/README.md}`。
+DEB 通过 `dpkg-shlibdeps` 生成动态库依赖（`libc6`、`libjemalloc2`、`libpcre2-8-0`、
+`liburing2`）；RPM 声明 `liburing`/`pcre2`/`jemalloc` 及自动 ELF 依赖。
+
+`dist/` 与 `*.deb`/`*.rpm` 已加入 `.gitignore`，属于本地构建产物或 GitHub Releases 附件，
+不随源码仓库提交。当前本地已构建并验证过（`dist/fnd_0.2.0_amd64.deb`、
+`dist/fnd-0.2.0-1.x86_64.rpm`），均可解包出可运行 `fnd 0.2.0` 二进制，且
+`dpkg-deb -c` / `rpm -qpl` 文件清单与 staging 安装一致。
