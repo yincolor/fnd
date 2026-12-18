@@ -1,6 +1,6 @@
 # fnd — 多线程目录遍历引擎
 
-本仓库是多线程目录遍历引擎的 C 语言实现（当前版本 0.2.0；P3 后续改进见 `CHANGELOG.md`）。
+本仓库是多线程目录遍历引擎的 C 语言实现（当前版本 0.3.0；变更见 `CHANGELOG.md`）。
 目标是在 Linux 上提供比 `fd` / `find` 更低系统调用开销、更优并行调度的目录遍历能力，同时保持
 与两者良好的命令行兼容性。
 
@@ -47,15 +47,21 @@ ASan/TSan 长时压力；真实测试目录基准需手动通过 `--test-files-d
 
 ## 使用方式
 
-`fnd` 支持两种调用风格，并根据参数自动选择模式：
-
-### 1. fd 兼容模式（默认）
-
-当参数中没有 find 专属谓词（如 `-name`、`-type`、`-maxdepth`、`-size`、`-not` 等）时，
-按 fd 风格解析：
+`fnd` 支持两种调用风格，**默认使用 find 模式**，通过 `--mode=fd|find` 显式指定
+（`--mode fd` 形式也接受）。不再根据参数自动猜测模式，也不会在解析失败后回退到另一种
+模式；选项与当前模式不匹配时会直接报参数错误（并提示应使用的 `--mode`）：
 
 ```bash
-fnd [OPTIONS] [PATTERN] [PATH]...
+fnd [OPTIONS] [PATH]... EXPRESSION   # 默认 / --mode=find
+fnd --mode=fd [OPTIONS] [PATTERN] [PATH]...
+```
+
+### 1. fd 兼容模式（`--mode=fd`）
+
+传入 `--mode=fd` 后按 fd 风格解析：
+
+```bash
+fnd --mode=fd [OPTIONS] [PATTERN] [PATH]...
 ```
 
 - `PATTERN` 默认为正则（PCRE2 JIT，智能大小写），匹配文件名；`-p/--full-path` 匹配完整路径
@@ -99,12 +105,14 @@ fd 兼容细节：
 - 管道关闭（EPIPE）：fd 模式忽略 SIGPIPE、立即停止遍历并返回 1；find 模式保留默认 SIGPIPE
   行为（由信号终止，shell 状态 141），与 GNU find 一致
 
-### 2. find 兼容模式
+### 2. find 兼容模式（默认，或 `--mode=find`）
 
-当出现 find 风格谓词时自动启用 find 语义（默认包含隐藏项、不读取忽略文件，并输出起始根自身）：
+默认即 find 模式；也可用 `--mode=find` 显式指定。保持 GNU find 默认语义：包含隐藏项、
+不读取忽略文件，并输出起始根自身：
 
 ```bash
-fnd [PATH]... EXPRESSION
+fnd [OPTIONS] [PATH]... EXPRESSION
+fnd --mode=find [OPTIONS] [PATH]... EXPRESSION
 ```
 
 支持的谓词：
@@ -127,6 +135,17 @@ fnd [PATH]... EXPRESSION
   与 GNU find 的 `-depth -empty` / `-depth -delete` 语义一致
 - `-prune`（`-depth` 下按 GNU find 语义不剪枝）
 
+find 模式可选启用 fd 风格能力（默认保持 GNU find 输出/执行语义，不改变原有短选项含义）：
+
+- `--no-hidden`：排除隐藏项；`--ignore` / `--no-ignore`：启用或禁用忽略规则
+  （配合已有的 `--ignore-file`、`--no-require-git`、`--no-ignore-parent`、
+  `--no-global-ignore-file`）
+- `--color=auto|always|never`：find 模式默认 `never`；`--hyperlink[=WHEN]` 默认 `never`
+- `--format TEMPLATE`、`--list-details`：仅作用于隐式默认打印；与 `-print`/`-printf`/
+  `-ls`/`-fprint*` 等显式 find 动作组合时直接报错
+- `--max-results N`、`--batch-size N`、`--parallel-exec`：`--parallel-exec` 仅并行化
+  批量 `-exec ... +` / `-execdir ... +`（配合 `--batch-size` 分成多个批次），默认仍串行
+
 示例：
 
 ```bash
@@ -136,6 +155,8 @@ fnd -L -type f /tmp/project
 fnd . -name '*.log' -fprintf /tmp/logs.txt '%p %s\n'
 fnd . -depth -empty -delete
 fnd . -name '*.c' -execdir grep -l TODO {} +
+fnd --ignore --no-hidden . -name '*.c'
+fnd . -name '*.c' -exec echo {} + --batch-size 32 --parallel-exec
 ```
 
 ## 架构与实现对应关系
@@ -173,7 +194,7 @@ fnd . -name '*.c' -execdir grep -l TODO {} +
   大小/目标类型批量 statx；完整路径 glob 保留 `*` 不跨 `/` 语义而 find `-path` 保持 fnmatch
   语义；`FND_SHARD_CHUNK` 用于大目录 batch 粒度/阈值；工作窃取按任务量自适应批量并按单项
   top-CAS 安全抢占；调度唤醒仅在休眠时 signal/归零时 broadcast，worker 数不超过可用 CPU。
-- **兼容性优先级**：以 GNU find 语义为优先，fd 选项作为补充；find 模式保留默认 SIGPIPE，
+- **兼容性优先级**：默认 find 模式、以 GNU find 语义为优先，fd 选项作为显式 `--mode=fd` 或 find 模式 opt-in 选项补充；find 模式保留默认 SIGPIPE，
   fd 模式将 EPIPE 转为立即停止并返回 1。
 - **后续路线图**：见 `TODO.md`；P3-16（自建依赖方向）继续暂缓。
 
@@ -187,20 +208,20 @@ ctest --test-dir build --output-on-failure
 
 - `tests/test_unit.c`：glob、PCRE2、正则字面量预过滤、fastscan SIMD/标量差分、表达式、忽略规则、
   无锁队列单线程与多线程窃取测试，以及路径工具测试
-- `tests/test_integration.py`：自动生成目录树，与仓库内 `bench/fd/.../fd 10.5.2`、系统 `find`
-  做结果集对比；测试固定使用仓库内 fd，若其缺失、不可执行或运行失败则测试直接失败（不回退
-  系统 fd）；
+- `tests/test_integration.py`：自动生成目录树，与命令行 `--fd PATH`（或环境变量 `FND_TEST_FD`；
+  未指定时从 PATH 查找 `fd`/`fdfind`）指定的 fd、系统 `find` 做结果集对比；显式指定的 fd
+  缺失、不可执行或运行失败直接失败，未找到 fd 时跳过 fd 差分测试并打印提示；
   覆盖隐藏/忽略/反选/锚定/目录限定、fd 与 find 两套 CLI 语义、`-0`、`-L` 环检测、
   分片、io_uring 与同步回退一致性、纯名称匹配零 stat、max-results、错误选项，
   以及 `FND_SIMD=0` 与默认 SIMD 的 glob/regex 输出等价、非 UTF-8、超 PATH_MAX 长路径、不可读目录退出码、`-P/-H/-L` 根符号链接、
   颜色/LS_COLORS 逐字节对齐、忽略规则边界/嵌套仓库/全局忽略、分片与并发压力、
   `--max-results` 与 `SIGINT` 取消、固定随机种子目录树差分、随机 fuzz/属性冒烟等测试
 
-基准详见 `bench/README.md`（包含基线刷新、手动 `--test-files-dir` 测试目录、启动延迟、冷/热缓存、I/O 背压、
+基准详见 `bench/README.md`（使用 `--fd PATH` 指定 fd 参考可执行文件，仓库不携带 fd 二进制；包含基线刷新、手动 `--test-files-dir` 测试目录、启动延迟、冷/热缓存、I/O 背压、
 过滤/动作矩阵、系统指标与回归门禁用法）：
 
 ```bash
-python3 bench/bench.py --quick
+python3 bench/bench.py --quick --fd /path/to/fd
 python3 bench/bench.py --threads-list 1,2,4,8 --files 100000
 python3 bench/bench.py --workloads test-files --test-files-dir /path/to/extracted_dir
 python3 bench/bench.py --workloads startup --runs 15 --threads-list 1,4
@@ -250,6 +271,15 @@ DEB 通过 `dpkg-shlibdeps` 生成动态库依赖（`libc6`、`libjemalloc2`、`
 `liburing2`）；RPM 声明 `liburing`/`pcre2`/`jemalloc` 及自动 ELF 依赖。
 
 `dist/` 与 `*.deb`/`*.rpm` 已加入 `.gitignore`，属于本地构建产物或 GitHub Releases 附件，
-不随源码仓库提交。当前本地已构建并验证过（`dist/fnd_0.2.0_amd64.deb`、
-`dist/fnd-0.2.0-1.x86_64.rpm`），均可解包出可运行 `fnd 0.2.0` 二进制，且
-`dpkg-deb -c` / `rpm -qpl` 文件清单与 staging 安装一致。
+不随源码仓库提交。CPack 流程已在 0.2.0 验证过（`dist/fnd_0.2.0_amd64.deb`、
+`dist/fnd-0.2.0-1.x86_64.rpm`）；0.3.0 可按同样方式生成并用 `dpkg-deb -c` / `rpm -qpl`
+核对文件清单与 staging 安装一致。
+
+GitHub Release 自动打包由 `.github/workflows/release.yml` 处理：推送版本 tag（例如
+`v0.3.0`）时，工作流会校验 tag 与 CMakeLists.txt 中的项目版本一致，编译并运行测试，
+再通过 CPack 生成 DEB/RPM 附加到该 tag 的 GitHub Release：
+
+```bash
+git tag v0.3.0
+git push origin v0.3.0
+```

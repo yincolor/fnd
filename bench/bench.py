@@ -39,7 +39,7 @@ _warned_cache = False
 
 
 def which(name):
-    for cand in ([name, name + "find"] if name == "fd" else [name]):
+    for cand in ([name, name + "find", name + "-find"] if name == "fd" else [name]):
         p = shutil.which(cand)
         if p:
             return p
@@ -566,13 +566,16 @@ def run_workload(name, dataset_root, specs, args, fnd, fd, find, threads_list,
                     # find; fd is the reference for these rows.
                     args_find = None
                 nul = "-0" in (args_fnd or []) or "--print0" in (args_fnd or [])
+                fnd_mode = "fd" if args_fd is not None else "find"
+                fnd_args = ["--mode=" + fnd_mode]
                 counts = {}
                 outputs = {}
                 if fd and verify and args_fd is not None:
                     counts["fd"], outputs["fd"] = count_output(
                         [fd, "-j", str(threads_list[0])] + args_fd, dataset_root)
                 counts["fnd"], outputs["fnd"] = count_output(
-                    [fnd, "-j", str(threads_list[0])] + args_fnd, dataset_root)
+                    [fnd] + fnd_args + ["-j", str(threads_list[0])] + args_fnd,
+                    dataset_root)
                 if find and args_find is not None:
                     counts["find"], outputs["find"] = count_output(
                         [find] + args_find, dataset_root)
@@ -580,9 +583,7 @@ def run_workload(name, dataset_root, specs, args, fnd, fd, find, threads_list,
                     # fd/fnd in fd mode append "/" to dirs while fd's lossy
                     # UTF-8 output replaces invalid bytes; normalize only the
                     # reference-specific differences.
-                    find_mode = ("-name" in (args_fnd or []) or
-                                 "-printf" in (args_fnd or []) or
-                                 "-exec" in (args_fnd or []))
+                    find_mode = fnd_mode == "find"
                     if fd and args_fd is not None and "fd" in counts:
                         verify_outputs(f"{label} vs fd", "fd", outputs["fd"],
                                        outputs["fnd"], nul=nul,
@@ -612,7 +613,8 @@ def run_workload(name, dataset_root, specs, args, fnd, fd, find, threads_list,
                             slow_delay_ms=args.slow_sink_delay_ms,
                             slow_chunk=args.slow_sink_chunk)
                     results["fnd"] = timed(
-                        [fnd, "-j", str(threads)] + args_fnd, dataset_root,
+                        [fnd] + fnd_args + ["-j", str(threads)] + args_fnd,
+                        dataset_root,
                         runs=args.runs, before_run=before_run, sink=sink,
                         slow_delay_ms=args.slow_sink_delay_ms,
                         slow_chunk=args.slow_sink_chunk)
@@ -622,7 +624,7 @@ def run_workload(name, dataset_root, specs, args, fnd, fd, find, threads_list,
                             runs=args.runs, before_run=before_run, sink=sink,
                             slow_delay_ms=args.slow_sink_delay_ms,
                             slow_chunk=args.slow_sink_chunk)
-                    fnd_cmd_stats = [fnd, "-j", str(threads)] + args_fnd
+                    fnd_cmd_stats = [fnd] + fnd_args + ["-j", str(threads)] + args_fnd
                     st = run_fnd_stats(fnd_cmd_stats, dataset_root)
                     metrics = None
                     if args.metrics:
@@ -659,7 +661,7 @@ def run_workload(name, dataset_root, specs, args, fnd, fd, find, threads_list,
                                 entry["metrics"] = metrics
                         record_result(entry)
                     if args.profile:
-                        sys_cmd = ([fnd, "-j", str(threads)] + args_fnd)
+                        sys_cmd = ([fnd] + fnd_args + ["-j", str(threads)] + args_fnd)
                         sc = profile_syscalls(sys_cmd, dataset_root)
                         if sc is not None:
                             print("    strace fnd: " +
@@ -706,7 +708,7 @@ def run_startup_workload(data, args, fnd, fd, find, threads_list, cache_modes):
                 env = {} if uring_on else {"FND_NO_URING": "1"}
                 suffix = "" if uring_on else " no_uring"
                 for threads in threads_list:
-                    cmd = [fnd, "-j", str(threads)] + fargs
+                    cmd = [fnd, "--mode=fd", "-j", str(threads)] + fargs
                     st = timed(cmd, root, env=env, runs=args.runs,
                                before_run=before_run, sink=args.output_sink,
                                slow_delay_ms=args.slow_sink_delay_ms,
@@ -885,9 +887,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fnd", default=DEFAULT_FND)
     ap.add_argument("--fd", default=None,
-                    help="manual debug override for the reference fd binary "
-                         "(default: bundled bench/fd/fd-v10.5.2.../fd; missing "
-                         "or failing default fails the benchmark)")
+                    help="path to the reference fd executable (e.g. a pinned "
+                         "fd 10.5 binary). If omitted, fd/fdfind is searched "
+                         "in PATH; if not found, fd reference runs/comparisons "
+                         "are disabled")
     ap.add_argument("--data-dir", default=None,
                     help="use/generate datasets under this directory "
                          "(e.g. a real NVMe/HDD mount)")
@@ -995,28 +998,37 @@ def main():
         print(f"fnd binary not found: {args.fnd}", file=sys.stderr)
         return 2
     fd = args.fd
+    fd_explicit = fd is not None
     if not fd:
-        bundled = os.path.join(ROOT, "bench", "fd",
-                               "fd-v10.5.2-x86_64-unknown-linux-gnu", "fd")
-        if not (os.path.isfile(bundled) and os.access(bundled, os.X_OK)):
-            print(f"bundled fd binary not found or not executable: {bundled} "
-                  "(use --fd PATH only for manual debugging)",
+        fd = which("fd")
+        if not fd:
+            print("note: fd reference disabled (no fd/fdfind in PATH; "
+                  "use --fd PATH)", flush=True)
+    else:
+        if not (os.path.isfile(fd) and os.access(fd, os.X_OK)):
+            print(f"fd binary not found or not executable: {fd}",
                   file=sys.stderr)
             return 2
-        fd = bundled
-    elif not (os.path.isfile(fd) and os.access(fd, os.X_OK)):
-        print(f"fd binary not found or not executable: {fd}", file=sys.stderr)
-        return 2
-    try:
-        fdv = subprocess.run([fd, "--version"], stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, timeout=30)
-    except Exception as e:
-        print(f"fd binary failed to run: {fd}: {e}", file=sys.stderr)
-        return 2
-    if fdv.returncode != 0:
-        print(f"fd --version failed (rc={fdv.returncode}): {fd}",
-              file=sys.stderr)
-        return 2
+    if fd:
+        try:
+            fdv = subprocess.run([fd, "--version"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, timeout=30)
+        except Exception as e:
+            if fd_explicit:
+                print(f"fd binary failed to run: {fd}: {e}", file=sys.stderr)
+                return 2
+            print(f"note: fd reference disabled ({fd}: {e})", flush=True)
+            fd = None
+        else:
+            if fdv.returncode != 0 or b"fd " not in fdv.stdout:
+                if fd_explicit:
+                    print(f"fd --version failed (rc={fdv.returncode}): {fd}",
+                          file=sys.stderr)
+                    return 2
+                print(f"note: fd reference disabled "
+                      f"({fd} --version failed: rc={fdv.returncode})",
+                      flush=True)
+                fd = None
     find = which("find")
     find_version = None
     if find:

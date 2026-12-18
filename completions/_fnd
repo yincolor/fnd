@@ -1,7 +1,12 @@
 #compdef fnd
 _fnd() {
   _arguments -s -S \
+    '--mode=[invocation mode]:mode:(fd find)' \
     '(-H --hidden)'{-H,--hidden}'[show hidden entries]' \
+    '--no-hidden[exclude hidden entries in find mode]' \
+    '--ignore[enable ignore files in find mode]' \
+    '--no-ignore[disable ignore files]' \
+    '--parallel-exec[parallelize batch exec]' \
     '(-I --no-ignore)'{-I,--no-ignore}'[do not respect ignore files]' \
     '(-u --unrestricted)'{-u,--unrestricted}'[show hidden and ignore nothing]' \
     '(-g --glob)'{-g,--glob}'[match pattern as glob]' \

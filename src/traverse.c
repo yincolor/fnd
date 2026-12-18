@@ -623,12 +623,12 @@ static void record_result(struct worker *w, const char *path, size_t len,
         }
         bool measure = measure_timings(ctx);
         uint64_t t0 = measure ? now_monotonic_ns() : 0;
-        if (!opt->find_mode && opt->fd_exec) {
+        if (opt->fd_exec) {
             char *p = xstrndup(path, len);
             fd_exec_handle_path(w, p);
             free(p);
             w->stats.outputs++;
-        } else if (!opt->find_mode && opt->format) {
+        } else if (opt->format) {
             size_t out_len = 0;
             char *s = fd_format_expand(opt->format, path, len, &out_len);
             append_out_bytes(w, s, out_len);
@@ -636,12 +636,11 @@ static void record_result(struct worker *w, const char *path, size_t len,
             append_out_bytes(w, &term, 1);
             free(s);
             w->stats.outputs++;
-        } else if (!opt->find_mode && opt->list_details) {
+        } else if (opt->list_details) {
             record_list_details(w, path, len, kind);
             w->stats.outputs++;
-        } else if (!opt->find_mode &&
-                   (opt->hyperlink_mode == 1 ||
-                    (opt->hyperlink_mode == 2 && ctx->out.color))) {
+        } else if (opt->hyperlink_mode == 1 ||
+                   (opt->hyperlink_mode == 2 && ctx->out.color)) {
             record_hlink(w, path, len);
             w->stats.outputs++;
         } else {
@@ -983,8 +982,90 @@ static int pending_ent_cmp(const void *a, const void *b) {
     return strcmp(da, db);
 }
 
+struct spawn_job {
+    char **argv;
+    char *chdir;
+};
+
+struct job_list {
+    struct spawn_job *v;
+    size_t n, cap;
+};
+
+static void jobs_push(struct job_list *jl, char **argv, const char *chdir) {
+    if (jl->n == jl->cap) {
+        jl->cap = jl->cap ? jl->cap * 2 : 8;
+        jl->v = xrealloc(jl->v, jl->cap * sizeof(*jl->v));
+    }
+    jl->v[jl->n].argv = argv;
+    jl->v[jl->n].chdir = chdir ? xstrdup(chdir) : NULL;
+    jl->n++;
+}
+
+struct parallel_spawn_ctx {
+    struct spawn_job *jobs;
+    size_t njobs;
+    _Atomic size_t next;
+};
+
+static void *parallel_spawn_worker(void *arg) {
+    struct parallel_spawn_ctx *pc = arg;
+    for (;;) {
+        size_t i = atomic_fetch_add_explicit(&pc->next, 1,
+                                             memory_order_relaxed);
+        if (i >= pc->njobs)
+            break;
+        (void)spawn_command(pc->jobs[i].argv, pc->jobs[i].chdir, NULL);
+    }
+    return NULL;
+}
+
+static void run_spawn_jobs(struct job_list *jl, bool parallel, int concurrency,
+                           struct action_env *ae) {
+    if (jl->n == 0) {
+        free(jl->v);
+        return;
+    }
+    if (!parallel || concurrency <= 1 || jl->n <= 1) {
+        for (size_t i = 0; i < jl->n; i++)
+            (void)spawn_command(jl->v[i].argv, jl->v[i].chdir, ae);
+    } else {
+        if (ae && ae->w)
+            out_buf_flush(&ae->w->outbuf, &ae->w->ctx->out);
+        int nt = concurrency;
+        if ((size_t)nt > jl->n)
+            nt = (int)jl->n;
+        if (nt < 1)
+            nt = 1;
+        struct parallel_spawn_ctx pc;
+        pc.jobs = jl->v;
+        pc.njobs = jl->n;
+        atomic_init(&pc.next, 0);
+        pthread_t *tids = xcalloc((size_t)nt, sizeof(*tids));
+        int started = 0;
+        for (int i = 0; i < nt; i++) {
+            if (pthread_create(&tids[started], NULL, parallel_spawn_worker,
+                               &pc) == 0)
+                started++;
+        }
+        for (int i = 0; i < started; i++)
+            pthread_join(tids[i], NULL);
+        if (started == 0) {
+            for (size_t i = 0; i < jl->n; i++)
+                (void)spawn_command(jl->v[i].argv, jl->v[i].chdir, ae);
+        }
+        free(tids);
+    }
+    for (size_t i = 0; i < jl->n; i++) {
+        free_exec_argv(jl->v[i].argv);
+        free(jl->v[i].chdir);
+    }
+    free(jl->v);
+}
+
 static void flush_exec_spec(struct action_env *ae, struct exec_spec *spec,
-                            uint32_t batch_size) {
+                            uint32_t batch_size, bool parallel,
+                            int concurrency) {
     if (!spec || !spec->batch)
         return;
     pthread_mutex_lock(&spec->lock);
@@ -1000,6 +1081,7 @@ static void flush_exec_spec(struct action_env *ae, struct exec_spec *spec,
         free(dirs);
         return;
     }
+    struct job_list jl = {0};
     if (spec->execdir) {
         struct pending_ent *ents = xmalloc(n * sizeof(*ents));
         for (size_t i = 0; i < n; i++) {
@@ -1030,8 +1112,9 @@ static void flush_exec_spec(struct action_env *ae, struct exec_spec *spec,
                 char **argv = build_exec_argv(spec, sub, count, &argc);
                 (void)argc;
                 if (!(ae && ae->w && stop_requested(ae->w->ctx)))
-                    (void)spawn_command(argv, cdir, ae);
-                free_exec_argv(argv);
+                    jobs_push(&jl, argv, cdir);
+                else
+                    free_exec_argv(argv);
                 free(sub);
             }
             i = j;
@@ -1043,40 +1126,42 @@ static void flush_exec_spec(struct action_env *ae, struct exec_spec *spec,
         free(ents);
         free(paths);
         free(dirs);
-        return;
-    }
-    size_t max = batch_size ? batch_size : n;
-    for (size_t start = 0; start < n; start += max) {
-        size_t count = n - start;
-        if (count > max)
-            count = max;
-        size_t argc = 0;
-        char **argv = build_exec_argv(spec, paths + start, count, &argc);
-        (void)argc;
-        (void)spawn_command(argv, NULL, ae);
-        free_exec_argv(argv);
-    }
-    for (size_t i = 0; i < n; i++)
-        free(paths[i]);
-    free(paths);
-    if (dirs) {
+    } else {
+        size_t max = batch_size ? batch_size : n;
+        for (size_t start = 0; start < n; start += max) {
+            size_t count = n - start;
+            if (count > max)
+                count = max;
+            size_t argc = 0;
+            char **argv = build_exec_argv(spec, paths + start, count, &argc);
+            (void)argc;
+            jobs_push(&jl, argv, NULL);
+        }
         for (size_t i = 0; i < n; i++)
-            free(dirs[i]);
-        free(dirs);
+            free(paths[i]);
+        free(paths);
+        if (dirs) {
+            for (size_t i = 0; i < n; i++)
+                free(dirs[i]);
+            free(dirs);
+        }
     }
+    run_spawn_jobs(&jl, parallel, concurrency, ae);
 }
 
 static void flush_expr_execs(const struct expr *e, struct action_env *ae,
-                             uint32_t batch_size) {
+                             uint32_t batch_size, bool parallel,
+                             int concurrency) {
     if (!e)
         return;
     if (e->type == EXPR_PRED) {
         if (e->pred->kind == PRED_EXEC)
-            flush_exec_spec(ae, e->pred->u.exec, batch_size);
+            flush_exec_spec(ae, e->pred->u.exec, batch_size, parallel,
+                            concurrency);
         return;
     }
     for (size_t i = 0; i < e->nkids; i++)
-        flush_expr_execs(e->kids[i], ae, batch_size);
+        flush_expr_execs(e->kids[i], ae, batch_size, parallel, concurrency);
 }
 
 static void fd_exec_handle_path(struct worker *w, const char *path) {
@@ -2156,9 +2241,11 @@ int traverse_run(const struct options *opt) {
 
     /* Flush batched -exec/-X commands and deferred directory deletions. */
     struct action_env flush_env = { nthreads > 0 ? &ctx.workers[0] : NULL };
+    int exec_concurrency = opt->threads > 0 ? opt->threads : available_cpus();
     if (opt->fd_exec)
-        flush_exec_spec(&flush_env, opt->fd_exec, opt->batch_size);
-    flush_expr_execs(opt->expr, &flush_env, opt->batch_size);
+        flush_exec_spec(&flush_env, opt->fd_exec, opt->batch_size, false, 1);
+    flush_expr_execs(opt->expr, &flush_env, opt->batch_size,
+                     opt->parallel_exec, exec_concurrency);
     flush_deferred_deletes(&ctx);
 
     /* Gather stats. */

@@ -1,5 +1,10 @@
 # fish completion for fnd
+complete -c fnd -l mode -r -a 'fd find' -d 'Invocation mode'
 complete -c fnd -s H -l hidden -d 'Show hidden entries'
+complete -c fnd -l no-hidden -d 'Exclude hidden entries in find mode'
+complete -c fnd -l ignore -d 'Enable ignore files in find mode'
+complete -c fnd -l no-ignore -d 'Disable ignore files'
+complete -c fnd -l parallel-exec -d 'Parallelize batch exec'
 complete -c fnd -s I -l no-ignore -d 'Do not respect ignore files'
 complete -c fnd -s u -l unrestricted -d 'Show hidden and ignore nothing'
 complete -c fnd -s g -l glob -d 'Match pattern as glob'

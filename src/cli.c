@@ -58,6 +58,60 @@ static bool options_add_ignore_file(struct options *opt, const char *path) {
     return true;
 }
 
+/* Match "--name" or "--name=value"; val is NULL when no "=value" part. */
+static bool long_opt_match(const char *tok, const char *name,
+                           const char **val) {
+    size_t n = strlen(name);
+    if (strncmp(tok, name, n) != 0)
+        return false;
+    if (tok[n] == '\0') {
+        *val = NULL;
+        return true;
+    }
+    if (tok[n] == '=') {
+        *val = tok + n + 1;
+        return true;
+    }
+    return false;
+}
+
+static bool find_style_option(const char *tok) {
+    static const char *const names[] = {
+        "-name", "-iname", "-path", "-ipath", "-type", "-maxdepth",
+        "-mindepth", "-mtime", "-mmin", "-perm", "-empty", "-not", "-or",
+        "-and", "-o", "-true", "-false", "-print", "-print0", "-P", "!",
+        "(", ")", "-regex", "-iregex", "-newer", "-newermt", "-quit",
+        "-depth", "-xdev", "-mount", "-delete", "-links", "-inum",
+        "-samefile", "-prune", "-printf", "-ls", "-fprint", "-fprint0",
+        "-fprintf", "-exec", "-execdir", "-files0-from", NULL
+    };
+    for (size_t i = 0; names[i]; i++) {
+        if (strcmp(tok, names[i]) == 0)
+            return true;
+    }
+    if (strncmp(tok, "-newer", 6) == 0 && strlen(tok) == 8)
+        return true;
+    return false;
+}
+
+static bool fd_style_option(const char *tok) {
+    static const char *const exact[] = {
+        "-g", "-F", "-e", "-E", "-t", "-d", "-i", "-s", "-u", "-I", "-0",
+        "-p", "-a", "-S", "-c", "-x", "-X", "-l", "--glob", "--fixed-strings",
+        "--extension", "--exclude", "--type", "--max-depth", "--min-depth",
+        "--full-path", "--absolute-path", "--ignore-case", "--case-sensitive",
+        "--unrestricted", "--print0", "--size", "--exec", "--exec-batch",
+        "--list-details", "--strip-cwd-prefix", "--and",
+        "--owner", "--changed-within", "--changed-before", "--newer",
+        "--older", NULL
+    };
+    for (size_t i = 0; exact[i]; i++) {
+        if (strcmp(tok, exact[i]) == 0)
+            return true;
+    }
+    return strncmp(tok, "--changed-", 10) == 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Parsing helpers                                                     */
 /* ------------------------------------------------------------------ */
@@ -446,11 +500,14 @@ static void print_usage(FILE *fp) {
     fprintf(fp,
 "fnd %s - multithreaded directory traversal engine\n"
 "\n"
-"Usage (fd-compatible):\n"
-"  fnd [OPTIONS] [PATTERN] [PATH]...\n"
-"\n"
-"Usage (find-compatible expression):\n"
+"Usage (find mode, default):\n"
 "  fnd [OPTIONS] [PATH]... EXPRESSION\n"
+"\n"
+"Usage (fd-compatible mode):\n"
+"  fnd --mode=fd [OPTIONS] [PATTERN] [PATH]...\n"
+"\n"
+"Mode selection:\n"
+"  --mode fd|find            select invocation style (default: find)\n"
 "\n"
 "fd-style options:\n"
 "  -H, --hidden              show hidden entries\n"
@@ -492,7 +549,7 @@ static void print_usage(FILE *fp) {
 "      --newer DATE          alias for --changed-within (date or duration)\n"
 "      --older DATE          alias for --changed-before\n"
 "\n"
-"find-style predicates/actions:\n"
+"find-style predicates/actions (default mode):\n"
 "  -name GLOB  -iname GLOB  -path GLOB  -ipath GLOB\n"
 "  -type TYPE  -size SPEC   -mtime N   -mmin N  -perm MODE  -empty\n"
 "  -newer FILE -newermt DATE -links N -inum N -samefile FILE\n"
@@ -501,6 +558,15 @@ static void print_usage(FILE *fp) {
 "  -exec CMD ... ; | +    -execdir CMD ... ; | +\n"
 "  -not / !    -o / -or     -a / -and  ( expression )\n"
 "  -maxdepth N -mindepth N\n"
+"  -P / -H / -L  -j/--threads N  --color WHEN  --stats  -q/--quiet\n"
+"\n"
+"find-mode opt-in fd features (defaults stay GNU find compatible):\n"
+"  --no-hidden                exclude hidden entries\n"
+"  --ignore / --no-ignore     enable/disable ignore files (.gitignore etc.)\n"
+"  --ignore-file PATH  --no-require-git  --no-ignore-parent\n"
+"  --no-global-ignore-file\n"
+"  --format TEMPLATE  --list-details  --hyperlink[=WHEN]\n"
+"  --max-results N  --batch-size N  --parallel-exec (parallel batch -exec ... +)\n"
 "\n"
 "  -h, --help                show this help\n"
 "  -V, --version             show version\n",
@@ -866,9 +932,21 @@ static struct expr *fp_parse_primary(struct find_parser *fp) {
         fp->opt->follow_cmdline = true;
         return expr_pred(pred_true());
     }
-    /* Fold in a few fd-style global options so mixed commands work. */
+    /* opt-in fd-style global options usable before or after roots */
     if (strcmp(tok, "--hidden") == 0) {
         fp->opt->show_hidden = true;
+        return expr_pred(pred_true());
+    }
+    if (strcmp(tok, "--no-hidden") == 0) {
+        fp->opt->show_hidden = false;
+        return expr_pred(pred_true());
+    }
+    if (strcmp(tok, "--ignore") == 0) {
+        fp->opt->ignore_enabled = true;
+        return expr_pred(pred_true());
+    }
+    if (strcmp(tok, "--no-ignore") == 0) {
+        fp->opt->ignore_enabled = false;
         return expr_pred(pred_true());
     }
     if (strcmp(tok, "--stats") == 0) {
@@ -887,17 +965,118 @@ static struct expr *fp_parse_primary(struct find_parser *fp) {
         fp->opt->ignore_parent = false;
         return expr_pred(pred_true());
     }
-    if (strcmp(tok, "--ignore-file") == 0) {
-        const char *arg = fp_need(fp, tok);
-        if (!arg)
-            return NULL;
-        options_add_ignore_file(fp->opt, arg);
-        fp->opt->ignore_enabled = true;
-        return expr_pred(pred_true());
-    }
     if (strcmp(tok, "--no-global-ignore-file") == 0) {
         fp->opt->global_ignore = false;
         return expr_pred(pred_true());
+    }
+    if (strcmp(tok, "--parallel-exec") == 0) {
+        fp->opt->parallel_exec = true;
+        return expr_pred(pred_true());
+    }
+    if (strcmp(tok, "--list-details") == 0) {
+        fp->opt->list_details = true;
+        return expr_pred(pred_true());
+    }
+    {
+        const char *val = NULL;
+        if (long_opt_match(tok, "--ignore-file", &val)) {
+            if (val && !*val) {
+                fp_error(fp, "option --ignore-file requires an argument");
+                return NULL;
+            }
+            if (!val) {
+                val = fp_need(fp, tok);
+                if (!val)
+                    return NULL;
+            }
+            options_add_ignore_file(fp->opt, val);
+            fp->opt->ignore_enabled = true;
+            return expr_pred(pred_true());
+        }
+        if (long_opt_match(tok, "--threads", &val)) {
+            if (!val) {
+                val = fp_need(fp, tok);
+                if (!val)
+                    return NULL;
+            }
+            uint64_t v;
+            if (!parse_u64(val, &v) || v < 1 || v > 1024) {
+                fp_error(fp, "invalid thread count: %s", val);
+                return NULL;
+            }
+            fp->opt->threads = (int)v;
+            return expr_pred(pred_true());
+        }
+        if (long_opt_match(tok, "--color", &val)) {
+            if (!val) {
+                val = fp_need(fp, tok);
+                if (!val)
+                    return NULL;
+            }
+            if (!parse_color_mode(val, &fp->opt->color_mode)) {
+                fp_error(fp, "invalid color mode: %s", val);
+                return NULL;
+            }
+            return expr_pred(pred_true());
+        }
+        if (long_opt_match(tok, "--format", &val)) {
+            if (val && !*val) {
+                fp_error(fp, "option --format requires an argument");
+                return NULL;
+            }
+            if (!val) {
+                val = fp_need(fp, tok);
+                if (!val)
+                    return NULL;
+            }
+            free(fp->opt->format);
+            fp->opt->format = xstrdup(val);
+            return expr_pred(pred_true());
+        }
+        if (long_opt_match(tok, "--max-results", &val)) {
+            if (!val) {
+                val = fp_need(fp, tok);
+                if (!val)
+                    return NULL;
+            }
+            int64_t v;
+            if (!parse_i64_arg(val, &v)) {
+                fp_error(fp, "invalid max-results: %s", val);
+                return NULL;
+            }
+            fp->opt->max_results = v;
+            return expr_pred(pred_true());
+        }
+        if (long_opt_match(tok, "--batch-size", &val)) {
+            if (!val) {
+                val = fp_need(fp, tok);
+                if (!val)
+                    return NULL;
+            }
+            uint64_t v;
+            if (!parse_u64(val, &v) || v > UINT32_MAX) {
+                fp_error(fp, "invalid --batch-size: %s", val);
+                return NULL;
+            }
+            fp->opt->batch_size = (uint32_t)v;
+            return expr_pred(pred_true());
+        }
+        if (long_opt_match(tok, "--hyperlink", &val) ||
+            long_opt_match(tok, "--hyperlinks", &val)) {
+            if (!val)
+                fp->opt->hyperlink_mode = 2;
+            else if (strcmp(val, "always") == 0)
+                fp->opt->hyperlink_mode = 1;
+            else if (strcmp(val, "never") == 0)
+                fp->opt->hyperlink_mode = 0;
+            else if (strcmp(val, "auto") == 0)
+                fp->opt->hyperlink_mode = 2;
+            else {
+                fp_error(fp, "invalid --hyperlink value: %s", val);
+                return NULL;
+            }
+            return expr_pred(pred_true());
+        }
     }
     if (strcmp(tok, "--threads") == 0 || strcmp(tok, "-j") == 0) {
         const char *arg = fp_need(fp, tok);
@@ -920,16 +1099,6 @@ static struct expr *fp_parse_primary(struct find_parser *fp) {
         fp->opt->threads = (int)v;
         return expr_pred(pred_true());
     }
-    if (strcmp(tok, "--color") == 0) {
-        const char *arg = fp_need(fp, tok);
-        if (!arg)
-            return NULL;
-        if (!parse_color_mode(arg, &fp->opt->color_mode)) {
-            fp_error(fp, "invalid color mode: %s", arg);
-            return NULL;
-        }
-        return expr_pred(pred_true());
-    }
     if (strcmp(tok, "-E") == 0 || strcmp(tok, "--exclude") == 0) {
         const char *arg = fp_need(fp, tok);
         if (!arg)
@@ -938,7 +1107,11 @@ static struct expr *fp_parse_primary(struct find_parser *fp) {
         return expr_pred(pred_true());
     }
     if (tok[0] == '-') {
-        fp_error(fp, "unsupported expression token: %s", tok);
+        if (fd_style_option(tok))
+            fp_error(fp, "unsupported expression token: %s "
+                         "(fd-style option; use --mode=fd)", tok);
+        else
+            fp_error(fp, "unsupported expression token: %s", tok);
         return NULL;
     }
     fp_error(fp, "unexpected argument in expression: %s", tok);
@@ -1169,6 +1342,12 @@ static int parse_fd_mode(int argc, char **argv, struct options *opt, char **errm
             }
             i++;
             continue;
+        }
+        if (find_style_option(arg)) {
+            *errmsg = fmt_err("find-style option %s is not valid in fd mode; "
+                              "omit --mode or use --mode=find", arg);
+            rc = -1;
+            goto done;
         }
         /* Short option cluster */
         for (size_t k = 1; arg[k]; k++) {
@@ -1656,88 +1835,71 @@ out:
 /* ------------------------------------------------------------------ */
 /* Public entry                                                        */
 /* ------------------------------------------------------------------ */
-static bool is_find_trigger(const char *t) {
-    static const char *const triggers[] = {
-        "-name", "-iname", "-path", "-ipath", "-type", "-maxdepth",
-        "-mindepth", "-size", "-mtime", "-mmin", "-perm", "-empty",
-        "-not", "-or", "-and", "-o", "-true", "-false", "-print",
-        "-print0", "-P", "!", "(", ")", "-regex", "-iregex", "-newer",
-        "-newermt", "-newerXY", "-quit", "-depth", "-xdev", "-mount", "-delete",
-        "-links", "-inum", "-samefile", "-prune", "-printf", "-ls",
-        "-fprint", "-fprint0", "-fprintf",
-        "-exec", "-execdir", "-files0-from", NULL
-    };
-    for (size_t i = 0; triggers[i]; i++) {
-        if (strcmp(t, triggers[i]) == 0)
-            return true;
+/* Extract the explicit --mode option (fd|find).  Default is find mode.
+   Returns 0 on success, -1 on error.  The returned argv excludes --mode
+   and is owned by the caller (strings remain owned by the original argv). */
+static int extract_mode(int argc, char **argv, bool *find_mode,
+                        int *out_argc, char ***out_argv, char **errmsg) {
+    char **av = xmalloc((size_t)(argc > 0 ? argc : 1) * sizeof(char *) + sizeof(char *));
+    int n = 0;
+    if (argc > 0)
+        av[n++] = argv[0];
+    bool seen = false;
+    bool mode_find = true; /* default: find mode */
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--") == 0) {
+            while (i < argc)
+                av[n++] = argv[i++];
+            break;
+        }
+        if (strcmp(a, "--mode") == 0 || strncmp(a, "--mode=", 7) == 0) {
+            if (seen) {
+                *errmsg = fmt_err("option --mode specified more than once");
+                free(av);
+                return -1;
+            }
+            const char *val;
+            if (strncmp(a, "--mode=", 7) == 0) {
+                val = a + 7;
+            } else {
+                if (i + 1 >= argc) {
+                    *errmsg = fmt_err("option --mode requires an argument");
+                    free(av);
+                    return -1;
+                }
+                val = argv[++i];
+            }
+            if (strcmp(val, "fd") == 0) {
+                mode_find = false;
+            } else if (strcmp(val, "find") == 0) {
+                mode_find = true;
+            } else {
+                *errmsg = fmt_err("invalid --mode value: %s (expected fd or find)",
+                                  val);
+                free(av);
+                return -1;
+            }
+            seen = true;
+            continue;
+        }
+        av[n++] = argv[i];
     }
-    if (strncmp(t, "-newer", 6) == 0 && strlen(t) == 8)
-        return true;
-    return false;
+    av[n] = NULL;
+    *find_mode = mode_find;
+    *out_argc = n;
+    *out_argv = av;
+    return 0;
 }
 
-int parse_cli(int argc, char **argv, struct options *opt, char **errmsg) {
-    memset(opt, 0, sizeof(*opt));
-    *errmsg = NULL;
-    opt->require_git = true;
-    opt->ignore_parent = true;
-    opt->global_ignore = true;
-    opt->max_depth = UINT32_MAX;
-    opt->min_depth = 0;
-    opt->max_results = -1;
-    opt->threads = 0;
-    opt->color_mode = 0;
-    opt->shard_chunk = 16384;
-    const char *env_chunk = getenv("FND_SHARD_CHUNK");
-    if (env_chunk && *env_chunk) {
-        uint64_t v;
-        if (parse_u64(env_chunk, &v) && v >= 64 && v <= 1000000)
-            opt->shard_chunk = (uint32_t)v;
-    }
-    const char *env_stats = getenv("FND_STATS");
-    if (env_stats && strcmp(env_stats, "1") == 0)
-        opt->stats = true;
-
-    /* Help / version anywhere before parsing. */
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--") == 0)
-            break;
-        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            print_usage(stdout);
-            return 2;
-        }
-        if (strcmp(argv[i], "-V") == 0 || strcmp(argv[i], "--version") == 0) {
-            printf("fnd %s\n", FND_VERSION);
-            return 2;
-        }
-    }
-
-    bool find_mode = false;
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--") == 0)
-            break;
-        if (is_find_trigger(argv[i])) {
-            find_mode = true;
-            break;
-        }
-    }
-    opt->find_mode = find_mode;
-
-    if (!find_mode) {
-        opt->show_hidden = false;
-        opt->ignore_enabled = true;
-        opt->print_root = false;
-        struct str_vec roots_out = {0};
-        int rc = parse_fd_mode(argc, argv, opt, errmsg, &roots_out);
-        sv_free(&roots_out);
-        return rc == 0 ? 0 : 1;
-    }
-
-    /* find mode defaults */
+static int parse_find_mode(int argc, char **argv, struct options *opt,
+                           char **errmsg) {
+    /* find mode defaults: stay GNU find compatible */
     opt->show_hidden = true;
     opt->ignore_enabled = false;
     opt->print_root = true;
     opt->full_path = false;
+    opt->color_mode = 2; /* find defaults to no color */
     opt->excludes = xcalloc(1, sizeof(*opt->excludes));
     struct str_vec roots = {0};
 
@@ -1830,6 +1992,21 @@ int parse_cli(int argc, char **argv, struct options *opt, char **errmsg) {
             i++;
             continue;
         }
+        if (strcmp(tok, "--no-hidden") == 0) {
+            opt->show_hidden = false;
+            i++;
+            continue;
+        }
+        if (strcmp(tok, "--ignore") == 0) {
+            opt->ignore_enabled = true;
+            i++;
+            continue;
+        }
+        if (strcmp(tok, "--no-ignore") == 0) {
+            opt->ignore_enabled = false;
+            i++;
+            continue;
+        }
         if (strcmp(tok, "--stats") == 0) {
             opt->stats = true;
             i++;
@@ -1855,30 +2032,129 @@ int parse_cli(int argc, char **argv, struct options *opt, char **errmsg) {
             i++;
             continue;
         }
-        if (strcmp(tok, "--ignore-file") == 0) {
-            if (i + 1 >= argc) {
-                *errmsg = fmt_err("option --ignore-file requires an argument");
-                sv_free(&roots);
-                return 1;
-            }
-            options_add_ignore_file(opt, argv[i + 1]);
-            opt->ignore_enabled = true;
-            i += 2;
+        if (strcmp(tok, "--parallel-exec") == 0) {
+            opt->parallel_exec = true;
+            i++;
             continue;
         }
-        if (strcmp(tok, "--color") == 0) {
-            if (i + 1 >= argc) {
-                *errmsg = fmt_err("option --color requires an argument");
-                sv_free(&roots);
-                return 1;
-            }
-            if (!parse_color_mode(argv[i + 1], &opt->color_mode)) {
-                *errmsg = fmt_err("invalid color mode: %s", argv[i + 1]);
-                sv_free(&roots);
-                return 1;
-            }
-            i += 2;
+        if (strcmp(tok, "--list-details") == 0) {
+            opt->list_details = true;
+            i++;
             continue;
+        }
+        {
+            const char *val = NULL;
+            if (long_opt_match(tok, "--ignore-file", &val)) {
+                if (val && !*val) {
+                    *errmsg = fmt_err("option --ignore-file requires an argument");
+                    sv_free(&roots);
+                    return 1;
+                }
+                if (!val) {
+                    if (i + 1 >= argc) {
+                        *errmsg = fmt_err("option --ignore-file requires an argument");
+                        sv_free(&roots);
+                        return 1;
+                    }
+                    val = argv[++i];
+                }
+                options_add_ignore_file(opt, val);
+                opt->ignore_enabled = true;
+                i++;
+                continue;
+            }
+            if (long_opt_match(tok, "--color", &val)) {
+                if (!val) {
+                    if (i + 1 >= argc) {
+                        *errmsg = fmt_err("option --color requires an argument");
+                        sv_free(&roots);
+                        return 1;
+                    }
+                    val = argv[++i];
+                }
+                if (!parse_color_mode(val, &opt->color_mode)) {
+                    *errmsg = fmt_err("invalid color mode: %s", val);
+                    sv_free(&roots);
+                    return 1;
+                }
+                i++;
+                continue;
+            }
+            if (long_opt_match(tok, "--format", &val)) {
+                if (val && !*val) {
+                    *errmsg = fmt_err("option --format requires an argument");
+                    sv_free(&roots);
+                    return 1;
+                }
+                if (!val) {
+                    if (i + 1 >= argc) {
+                        *errmsg = fmt_err("option --format requires an argument");
+                        sv_free(&roots);
+                        return 1;
+                    }
+                    val = argv[++i];
+                }
+                free(opt->format);
+                opt->format = xstrdup(val);
+                i++;
+                continue;
+            }
+            if (long_opt_match(tok, "--max-results", &val)) {
+                if (!val) {
+                    if (i + 1 >= argc) {
+                        *errmsg = fmt_err("option --max-results requires an argument");
+                        sv_free(&roots);
+                        return 1;
+                    }
+                    val = argv[++i];
+                }
+                int64_t v;
+                if (!parse_i64_arg(val, &v)) {
+                    *errmsg = fmt_err("invalid max-results: %s", val);
+                    sv_free(&roots);
+                    return 1;
+                }
+                opt->max_results = v;
+                i++;
+                continue;
+            }
+            if (long_opt_match(tok, "--batch-size", &val)) {
+                if (!val) {
+                    if (i + 1 >= argc) {
+                        *errmsg = fmt_err("option --batch-size requires an argument");
+                        sv_free(&roots);
+                        return 1;
+                    }
+                    val = argv[++i];
+                }
+                uint64_t v;
+                if (!parse_u64(val, &v) || v > UINT32_MAX) {
+                    *errmsg = fmt_err("invalid --batch-size: %s", val);
+                    sv_free(&roots);
+                    return 1;
+                }
+                opt->batch_size = (uint32_t)v;
+                i++;
+                continue;
+            }
+            if (long_opt_match(tok, "--hyperlink", &val) ||
+                long_opt_match(tok, "--hyperlinks", &val)) {
+                if (!val)
+                    opt->hyperlink_mode = 2;
+                else if (strcmp(val, "always") == 0)
+                    opt->hyperlink_mode = 1;
+                else if (strcmp(val, "never") == 0)
+                    opt->hyperlink_mode = 0;
+                else if (strcmp(val, "auto") == 0)
+                    opt->hyperlink_mode = 2;
+                else {
+                    *errmsg = fmt_err("invalid --hyperlink value: %s", val);
+                    sv_free(&roots);
+                    return 1;
+                }
+                i++;
+                continue;
+            }
         }
         if (tok[0] == '-' || strcmp(tok, "!") == 0 || strcmp(tok, "(") == 0)
             break;
@@ -1911,6 +2187,13 @@ int parse_cli(int argc, char **argv, struct options *opt, char **errmsg) {
         sv_free(&roots);
         return 1;
     }
+    if (opt->find_has_action && (opt->format || opt->list_details)) {
+        *errmsg = fmt_err("--format/--list-details only apply to the implicit "
+                          "print and cannot be combined with explicit find actions");
+        expr_free(e);
+        sv_free(&roots);
+        return 1;
+    }
     opt->expr = e;
     opt->expr_needs_stat = expr_requires_stat(e);
 
@@ -1920,6 +2203,65 @@ int parse_cli(int argc, char **argv, struct options *opt, char **errmsg) {
     opt->roots = roots.v;
     opt->implicit_root = false;
     return 0;
+}
+
+int parse_cli(int argc, char **argv, struct options *opt, char **errmsg) {
+    memset(opt, 0, sizeof(*opt));
+    *errmsg = NULL;
+    opt->require_git = true;
+    opt->ignore_parent = true;
+    opt->global_ignore = true;
+    opt->max_depth = UINT32_MAX;
+    opt->min_depth = 0;
+    opt->max_results = -1;
+    opt->threads = 0;
+    opt->color_mode = 0;
+    opt->shard_chunk = 16384;
+    const char *env_chunk = getenv("FND_SHARD_CHUNK");
+    if (env_chunk && *env_chunk) {
+        uint64_t v;
+        if (parse_u64(env_chunk, &v) && v >= 64 && v <= 1000000)
+            opt->shard_chunk = (uint32_t)v;
+    }
+    const char *env_stats = getenv("FND_STATS");
+    if (env_stats && strcmp(env_stats, "1") == 0)
+        opt->stats = true;
+
+    /* Help / version anywhere before parsing. */
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0)
+            break;
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage(stdout);
+            return 2;
+        }
+        if (strcmp(argv[i], "-V") == 0 || strcmp(argv[i], "--version") == 0) {
+            printf("fnd %s\n", FND_VERSION);
+            return 2;
+        }
+    }
+
+    bool find_mode = true;
+    int pargc = 0;
+    char **pargv = NULL;
+    if (extract_mode(argc, argv, &find_mode, &pargc, &pargv, errmsg) != 0)
+        return 1;
+    opt->find_mode = find_mode;
+
+    if (!find_mode) {
+        opt->show_hidden = false;
+        opt->ignore_enabled = true;
+        opt->print_root = false;
+        struct str_vec roots_out = {0};
+        int rc = parse_fd_mode(pargc, pargv, opt, errmsg, &roots_out);
+        sv_free(&roots_out);
+        free(pargv);
+        return rc == 0 ? 0 : 1;
+    }
+
+    int rc = parse_find_mode(pargc, pargv, opt, errmsg);
+    free(pargv);
+    return rc;
 }
 
 void free_options(struct options *opt) {

@@ -1,5 +1,44 @@
 # CHANGELOG
 
+## v0.3.0（CLI 模式破坏性修复与 find 模式吸收 fd 能力）
+
+### 破坏性变更
+- **模式选择改为显式且默认 find**：`fnd` 不再通过扫描参数判断 fd/find 风格，默认一律按
+  find 表达式模式解析；新增 `--mode=fd|find`（支持 `--mode fd`），不支持 `auto`，重复/非法
+  模式值直接报错。`--` 之后的 `--mode` 按普通参数处理。
+- **错误立即暴露**：find 模式遇到 fd 专属短/长选项报错并提示 `--mode=fd`；fd 模式遇到
+  find 风格选项报错并提示 `--mode=find`；不再有任何自动回退。
+- find 模式默认颜色改为 `never`，与 GNU find 输出风格一致；fd 模式仍默认 `auto`。
+- 版本号升至 0.3.0（CMake 与 `FND_VERSION`）；README、MIGRATION、man page、completion
+  与测试/基准全部改为显式模式调用。
+
+### find 模式 opt-in fd 能力
+- 忽略/隐藏：`--no-hidden`、`--ignore`、`--no-ignore`（配合既有 `--ignore-file`、
+  `--no-require-git`、`--no-ignore-parent`、`--no-global-ignore-file`）。
+- 输出：`--color=auto|always|never`（默认 never）、`--hyperlink[=WHEN]`、`--format TEMPLATE`、
+  `--list-details`；后两者仅作用于隐式默认打印，与 `-print`/`-printf`/`-ls`/`-fprint*`
+  等显式 find 动作组合时报错。
+- 控制：`--max-results N`、`--batch-size N`、`--parallel-exec`（仅并行化批量
+  `-exec ... +` / `-execdir ... +`，默认仍串行）。
+- 解耦 `traverse.c` 中输出功能对 `find_mode` 的硬编码门控；find 默认包含隐藏项、不读忽略
+  文件、输出根自身、`-P/-H/-L` 与动作语义保持不变。
+
+### 测试与基准
+- 集成测试显式区分 `--mode=fd` / `--mode=find`，新增 `test_mode_and_find_fd_opts` 覆盖
+  默认 find、显式模式、冲突选项报错、非法/重复 `--mode`，以及 find 模式忽略/隐藏/颜色/
+  格式/超链接/max-results/并行批处理。
+- `bench/bench.py` 不再通过参数猜测模式：fd 风格行显式传 `--mode=fd`，find 风格行传
+  `--mode=find`，启动 workload 显式使用 fd 模式。
+- **移除仓库内捆带的 fd 二进制 `bench/fd/`**，避免远程仓库占用 4MB+ 空间：
+  `bench/bench.py` 通过 `--fd PATH` 指定参考 fd（未指定时查 PATH，找不到则禁用 fd 对照并
+  提示）；`tests/test_integration.py` 支持 `--fd PATH` / 环境变量 `FND_TEST_FD`（未指定时
+  查 PATH，找不到则跳过 fd 差分测试并提示），`tests/CMakeLists.txt` 新增 `FND_TEST_FD`
+  配置项透传 `--fd`。显式指定但不可执行/启动失败仍直接失败。
+- 新增 `.gitignore` 忽略 `build*/`、`dist/`、`*.deb`、`*.rpm`、`bench/fd/` 等本地产物。
+- 新增 `.github/workflows/release.yml`：推送 `v*` 版本 tag 时校验 tag 与项目版本一致、
+  构建并测试，使用 CPack 生成 DEB/RPM 并上传到对应 GitHub Release。
+
+
 ## 调度唤醒与 SIMD 字面量预过滤优化（未发布，版本号保持 0.2.0）
 
 - **调度器唤醒路径削减**：`src/traverse.c` 移除 `ctx_submit`/`ctx_item_done` 对全局

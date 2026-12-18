@@ -1,20 +1,28 @@
-.TH FND 1 "2026-12-18" "fnd 0.2.0" "User Commands"
+.TH FND 1 "2026-12-18" "fnd 0.3.0" "User Commands"
 .SH NAME
 fnd \- multithreaded fd/find-compatible directory traversal engine
 .SH SYNOPSIS
 .B fnd
-[\fIOPTIONS\fR] [\fIPATTERN\fR] [\fIPATH\fR...]
+[\fIOPTIONS\fR] [\fIPATH\fR...] \fIEXPRESSION\fR
 .br
 .B fnd
-[\fIOPTIONS\fR] [\fIPATH\fR...] \fIEXPRESSION\fR
+\fB--mode=fd\fR [\fIOPTIONS\fR] [\fIPATTERN\fR] [\fIPATH\fR...]
 .SH DESCRIPTION
 .B fnd
-is a multithreaded directory traversal tool with an fd-compatible default mode
-and a find-compatible expression mode.  It batches \fBgetdents64\fR(2) reads,
+is a multithreaded directory traversal tool with a find-compatible default
+expression mode and an explicit fd-compatible mode selected with
+.BR --mode=fd .
+No automatic mode guessing or fallback is performed; mode-mismatched options
+are usage errors.
+.SH MODE SELECTION
+.TP
+.BI --mode " fd|find"
+Select invocation mode.  Default is find mode.  Only fd and find are accepted.
+  It batches \fBgetdents64\fR(2) reads,
 uses Chase-Lev-style work stealing, prunes ignored directories early, and uses
 io_uring batched \fBstatx\fR(2) when metadata is required (with transparent
 synchronous fallback).
-.SH FD-STYLE OPTIONS
+.SH FD-STYLE OPTIONS (with --mode=fd)
 .TP
 .BR -H ", " --hidden
 Show hidden entries.
@@ -162,8 +170,39 @@ Actions:
 Explicit actions suppress the implicit default print.  -execdir ... + groups
 pending arguments per directory.  With -depth, directories (including roots)
 are evaluated strictly after their children.
+.SH FIND-MODE OPT-IN FD FEATURES
+These options are accepted in find mode without changing GNU find defaults:
+.TP
+.B --no-hidden
+Exclude hidden entries (find mode includes them by default).
+.TP
+.B --ignore / --no-ignore
+Enable or disable ignore files.  Related options: --ignore-file,
+--no-require-git, --no-ignore-parent, --no-global-ignore-file.
+.TP
+.BI --color " " WHEN
+Color mode auto, always, never; find mode defaults to never.
+.TP
+.B --format " " \fITEMPLATE\fR
+Print implicit results with fd-style template; conflicts with explicit find
+actions.
+.TP
+.B --list-details
+ls -l style implicit output; conflicts with explicit find actions.
+.TP
+.B --hyperlink[=WHEN]
+OSC 8 hyperlinks on implicit output; default never.
+.TP
+.B --max-results " " \fIN\fR
+Stop after N results.
+.TP
+.B --batch-size " " \fIN\fR
+Split batched -exec ... + / -execdir ... + invocations.
+.TP
+.B --parallel-exec
+Parallelize batched -exec ... + / -execdir ... + actions (serial by default).
 .SH IGNORE RULES
-By default fnd honors \fI.gitignore\fR (inside git repositories unless
+In fd mode by default fnd honors \fI.gitignore\fR (inside git repositories unless
 --no-require-git), \fI.ignore\fR, \fI.fdignore\fR, \fI.git/info/exclude\fR,
 parent ignore files, global git ignore (core.excludesFile or
 $XDG_CONFIG_HOME/git/ignore), and --ignore-file entries.  Ignore files are
@@ -211,7 +250,7 @@ predicate truth only, matching GNU find.
 Find C files while pruning build directories:
 .PP
 .nf
-fnd -e c --prune build .
+fnd --mode=fd -e c --prune build .
 fnd . -name build -prune -o -name '*.c' -print
 .fi
 .PP
@@ -225,8 +264,8 @@ fnd . -name '*.c' -printf '%p %s bytes\\n'
 Run a command per result or once in batches:
 .PP
 .nf
-fnd -e txt -x wc -l {}
-fnd -e txt -X tar czf out.tgz
+fnd --mode=fd -e txt -x wc -l {}
+fnd --mode=fd -e txt -X tar czf out.tgz
 .fi
 .SH SEE ALSO
 .BR find (1),

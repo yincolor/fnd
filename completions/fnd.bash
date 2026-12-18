@@ -4,7 +4,7 @@ _fnd() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    opts="-H --hidden -I --no-ignore -u --unrestricted -g --glob -F --fixed-strings \
+    opts="--mode --no-hidden --ignore --no-ignore --parallel-exec --batch-size -H --hidden -I --no-ignore -u --unrestricted -g --glob -F --fixed-strings \
 -e --extension -E --exclude -t --type -d --max-depth --min-depth -p --full-path \
 -a --absolute-path -L --follow -i --ignore-case -s --case-sensitive -0 --print0 \
 -j --threads -c --color -S --size --max-results --owner --and --prune \
@@ -20,6 +20,8 @@ _fnd() {
             COMPREPLY=( $(compgen -W "1 2 4 8 16" -- "$cur") ); return 0 ;;
         -c|--color)
             COMPREPLY=( $(compgen -W "auto always never" -- "$cur") ); return 0 ;;
+        --mode)
+            COMPREPLY=( $(compgen -W "fd find" -- "$cur") ); return 0 ;;
         -t|--type)
             COMPREPLY=( $(compgen -W "f d l x e s p b c" -- "$cur") ); return 0 ;;
         --strip-cwd-prefix|--hyperlink|--hyperlinks)

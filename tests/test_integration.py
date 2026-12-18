@@ -12,11 +12,45 @@ import sys
 import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FND = os.path.abspath(sys.argv[1])
-# Tests always use the bundled fd (never the system fd/fdfind).  A missing,
-# non-executable, or failing bundled fd is a hard test failure.
-FD = os.path.join(REPO_ROOT, "bench", "fd",
-                  "fd-v10.5.2-x86_64-unknown-linux-gnu", "fd")
+
+def _parse_cli(argv):
+    fnd = None
+    fd = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--fd":
+            if i + 1 >= len(argv):
+                sys.stderr.write("test_integration.py: --fd requires a path\n")
+                sys.exit(2)
+            fd = argv[i + 1]
+            i += 2
+        elif a.startswith("--fd="):
+            fd = a[5:]
+            i += 1
+        elif a in ("-h", "--help"):
+            print("usage: test_integration.py <fnd> [--fd PATH]")
+            sys.exit(0)
+        elif a.startswith("-"):
+            sys.stderr.write(f"test_integration.py: unknown option: {a}\n")
+            sys.exit(2)
+        elif fnd is None:
+            fnd = a
+            i += 1
+        else:
+            sys.stderr.write(f"test_integration.py: unexpected argument: {a}\n")
+            sys.exit(2)
+    if fnd is None:
+        sys.stderr.write("test_integration.py: missing fnd executable\n")
+        sys.exit(2)
+    return os.path.abspath(fnd), fd
+
+_FND_ARG, _FD_ARG = _parse_cli(sys.argv[1:])
+FND = _FND_ARG
+FD_EXPLICIT = bool(_FD_ARG or os.environ.get("FND_TEST_FD"))
+FD = _FD_ARG or os.environ.get("FND_TEST_FD")
+if not FD:
+    FD = shutil.which("fd") or shutil.which("fdfind") or shutil.which("fd-find")
 FIND = shutil.which("find")
 
 passed = 0
@@ -129,6 +163,106 @@ def stats_from(stderr_text):
             out[k] = v
     return out
 
+def test_mode_and_find_fd_opts():
+    root = tempfile.mkdtemp(prefix="fnd_mode_")
+    try:
+        os.makedirs(os.path.join(root, ".git", "info"))
+        os.makedirs(os.path.join(root, "sub"))
+        for rel in ["a.c", "b.txt", ".hidden.c", "sub/x.c", "sub/drop.log"]:
+            p = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(b"x")
+        with open(os.path.join(root, ".gitignore"), "w") as f:
+            f.write("*.log\n")
+
+        # Default mode is find, with GNU find defaults (root + hidden entries).
+        if FIND:
+            compare("mode:default_find", [FIND], [FND], root)
+            compare("mode:explicit_find", [FIND], [FND, "--mode=find"], root)
+        r = run([FND], root)
+        report(r.returncode == 0 and b"." in r.stdout.splitlines() and
+               b"./.hidden.c" in r.stdout.splitlines(),
+               "mode:default_find_root_hidden", f"out={r.stdout[:300]!r}")
+
+        # fd mode works with both --mode=fd and --mode fd.
+        if FD:
+            compare("mode:fd_equals", [FD], [FND, "--mode=fd"], root)
+            compare("mode:fd_space", [FD, "-t", "f"], [FND, "--mode", "fd", "-t", "f"], root)
+        r = run([FND, "--mode=fd", "-t", "f"], root)
+        report(r.returncode == 0 and b"a.c" in r.stdout and b".hidden.c" not in r.stdout,
+               "mode:fd_basic", f"out={r.stdout[:200]!r}")
+
+        # No silent fallback: wrong-mode options are usage errors with hints.
+        r = run([FND, "-e", "c"], root)
+        report(r.returncode != 0 and b"--mode=fd" in r.stderr,
+               "mode:fd_option_in_find_error", f"rc={r.returncode} err={r.stderr!r}")
+        r = run([FND, "--mode=fd", "-name", "*.c"], root)
+        report(r.returncode != 0 and b"--mode=find" in r.stderr,
+               "mode:find_option_in_fd_error", f"rc={r.returncode} err={r.stderr!r}")
+        r = run([FND, "--mode=auto", "."], root)
+        report(r.returncode != 0 and b"expected fd or find" in r.stderr,
+               "mode:auto_removed", f"rc={r.returncode} err={r.stderr!r}")
+        r = run([FND, "--mode=fd", "--mode=find", "."], root)
+        report(r.returncode != 0 and b"more than once" in r.stderr,
+               "mode:duplicate_error", f"rc={r.returncode} err={r.stderr!r}")
+
+        # find-mode opt-in fd features keep GNU find defaults unless requested.
+        r = run([FND, "--no-hidden", ".", "-type", "f"], root)
+        lines = out_lines(r)
+        report(r.returncode == 0 and b"./.hidden.c" not in lines and
+               b"./a.c" in lines, "findopt:no_hidden", f"out={r.stdout[:300]!r}")
+        r = run([FND, "--ignore", "--no-hidden", ".", "-type", "f"], root)
+        lines = out_lines(r)
+        report(r.returncode == 0 and b"./sub/drop.log" not in lines and
+               b"./a.c" in lines, "findopt:ignore", f"out={r.stdout[:300]!r}")
+        r = run([FND, "--no-ignore", "--no-hidden", ".", "-type", "f"], root)
+        lines = out_lines(r)
+        report(r.returncode == 0 and b"./sub/drop.log" in lines,
+               "findopt:no_ignore", f"out={r.stdout[:300]!r}")
+
+        # Default find output is uncolored; explicit --color=always colors it.
+        r_def = run([FND, ".", "-name", "a.c"], root)
+        r_col = run([FND, "--color=always", ".", "-name", "a.c"], root)
+        report(r_def.returncode == 0 and b"\x1b[" not in r_def.stdout and
+               r_col.returncode == 0 and b"\x1b[" in r_col.stdout,
+               "findopt:color_optin",
+               f"def={r_def.stdout[:100]!r} col={r_col.stdout[:100]!r}")
+
+        r = run([FND, "--format", "{/}", ".", "-name", "*.c"], root)
+        report(r.returncode == 0 and
+               out_lines(r) == [b".hidden.c", b"a.c", b"x.c"],
+               "findopt:format", f"rc={r.returncode} out={r.stdout[:200]!r}")
+        r = run([FND, "--format", "{/}", ".", "-name", "*.c", "-print"], root)
+        report(r.returncode != 0 and b"cannot be combined" in r.stderr,
+               "findopt:format_explicit_action_error",
+               f"rc={r.returncode} err={r.stderr!r}")
+        r = run([FND, "--list-details", ".", "-name", "a.c"], root)
+        report(r.returncode == 0 and b"-rw" in r.stdout and b"./a.c" in r.stdout,
+               "findopt:list_details", f"rc={r.returncode} out={r.stdout[:200]!r}")
+        r = run([FND, "--list-details", ".", "-name", "a.c", "-ls"], root)
+        report(r.returncode != 0 and b"cannot be combined" in r.stderr,
+               "findopt:list_details_action_error",
+               f"rc={r.returncode} err={r.stderr!r}")
+        r = run([FND, "--hyperlink=always", ".", "-name", "a.c"], root)
+        report(r.returncode == 0 and b"\x1b]8;;file://" in r.stdout,
+               "findopt:hyperlink", f"rc={r.returncode} out={r.stdout[:200]!r}")
+        r = run([FND, "--max-results", "2", ".", "-type", "f"], root)
+        report(r.returncode == 0 and len(r.stdout.splitlines()) == 2,
+               "findopt:max_results", f"rc={r.returncode} out={r.stdout[:200]!r}")
+
+        # Parallel batch exec is opt-in and produces the same path set.
+        cmds = [FND, ".", "-name", "*.c", "-exec", "echo", "{}", "+"]
+        rs = run(cmds, root)
+        rp = run(cmds + ["--batch-size", "1", "--parallel-exec"], root)
+        report(rs.returncode == 0 and rp.returncode == 0 and
+               sorted(rs.stdout.split()) == sorted(rp.stdout.split()),
+               "findopt:parallel_exec",
+               f"serial={rs.stdout[:200]!r} par={rp.stdout[:200]!r}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_edge_cases():
     edge = tempfile.mkdtemp(prefix="fnd_edge_")
     unread = os.path.join(edge, "unread")
@@ -184,7 +318,7 @@ def test_edge_cases():
                     [FND, "-L", "loop", "-name", "*"], edge)
         if FD:
             compare("edge:loop_fd_L", [FD, "-L", ".", "loop"],
-                    [FND, "-L", ".", "loop"], edge)
+                    [FND, "--mode=fd", "-L", ".", "loop"], edge)
 
         # errors: missing root and unreadable directory
         os.makedirs(os.path.join(unread))
@@ -198,7 +332,7 @@ def test_edge_cases():
                         [FND, ".", "-name", "*"], edge)
             # fd silently ignores an unreadable existing root and returns 0;
             # fnd reports the error and returns nonzero (find-like contract).
-            rf = run([FND, ".", "unread"], edge)
+            rf = run([FND, "--mode=fd", ".", "unread"], edge)
             report(rf.returncode != 0 and not rf.stdout and rf.stderr,
                    "edge:unread_fd_root",
                    f"fnd_rc={rf.returncode} fnd_err={rf.stderr[:200]!r}")
@@ -219,7 +353,7 @@ def test_edge_cases():
         if FD:
             compare("edge:missing_fd_root",
                     [FD, ".", "missing"],
-                    [FND, ".", "missing"], edge)
+                    [FND, "--mode=fd", ".", "missing"], edge)
 
         # non-UTF-8 names
         bad = os.path.join(edge.encode(), b"badname")
@@ -228,7 +362,7 @@ def test_edge_cases():
             f.write(b"x")
         if FD:
             compare("edge:non_utf8_fd",
-                    [FD, ".", "badname"], [FND, ".", "badname"], edge)
+                    [FD, ".", "badname"], [FND, "--mode=fd", ".", "badname"], edge)
         if FIND:
             compare("edge:non_utf8_find",
                     [FIND, "badname", "-name", "*.txt"],
@@ -274,21 +408,21 @@ def test_color_alignment():
         sock.bind(os.path.join(cdir, "sock"))
 
         compare("color:default", [FD, "-c", "always", "."],
-                [FND, "-c", "always", "."], cdir)
+                [FND, "--mode=fd", "-c", "always", "."], cdir)
         compare("color:explicit_dot", [FD, "-c", "always", ".", "./"],
-                [FND, "-c", "always", ".", "./"], cdir)
+                [FND, "--mode=fd", "-c", "always", ".", "./"], cdir)
         compare("color:root_dir", [FD, "-c", "always", ".", "d"],
-                [FND, "-c", "always", ".", "d"], cdir)
+                [FND, "--mode=fd", "-c", "always", ".", "d"], cdir)
         compare("color:print0", [FD, "-0", "-c", "always", "."],
-                [FND, "-0", "-c", "always", "."], cdir, nul=True)
+                [FND, "--mode=fd", "-0", "-c", "always", "."], cdir, nul=True)
         compare("color:symlinks", [FD, "-c", "always", "-t", "l", "."],
-                [FND, "-c", "always", "-t", "l", "."], cdir)
+                [FND, "--mode=fd", "-c", "always", "-t", "l", "."], cdir)
         compare("color:files", [FD, "-c", "always", "-t", "f", "."],
-                [FND, "-c", "always", "-t", "f", "."], cdir)
+                [FND, "--mode=fd", "-c", "always", "-t", "f", "."], cdir)
         for lc in ("di=31:ex=35", "di=01;34:ln=31", "su=31:tw=35"):
             compare(f"color:LS_COLORS:{lc}",
                     [FD, "-c", "always", "-t", "d", "."],
-                    [FND, "-c", "always", "-t", "d", "."], cdir,
+                    [FND, "--mode=fd", "-c", "always", "-t", "d", "."], cdir,
                     env_a={"LS_COLORS": lc}, env_b={"LS_COLORS": lc})
     finally:
         if sock:
@@ -314,7 +448,7 @@ def test_long_paths():
         expected_path_len = 2 + depth * (len(comp) + 1) - 1  # display ./...
         assert expected_path_len > 4096
 
-        r = run([FND, "--stats"], base)
+        r = run([FND, "--mode=fd", "--stats"], base)
         lines = r.stdout.splitlines()
         st = stats_from(r.stderr.decode("utf-8", "replace"))
         maxlen = max((len(x) for x in lines), default=0)
@@ -330,7 +464,7 @@ def test_long_paths():
                "longpath:find_mode",
                f"rc={r.returncode} lines={len(lines)} err={r.stderr[:300]!r}")
 
-        r = run([FND, "-t", "e"], base)
+        r = run([FND, "--mode=fd", "-t", "e"], base)
         lines = r.stdout.splitlines()
         report(r.returncode == 0 and len(lines) == 2 and
                all(len(x) > 4096 for x in lines) and
@@ -339,7 +473,7 @@ def test_long_paths():
                "longpath:empty_predicate",
                f"rc={r.returncode} lines={len(lines)} err={r.stderr[:300]!r}")
 
-        r = run([FND, "-S", "0b"], base)
+        r = run([FND, "--mode=fd", "-S", "0b"], base)
         lines = r.stdout.splitlines()
         report(r.returncode == 0 and len(lines) == 1 and
                len(lines[0]) > 4096 and lines[0].endswith(b"/leaf.txt"),
@@ -384,10 +518,10 @@ def test_ignore_edges():
             ]))
         with open(os.path.join(root, "nested", ".gitignore"), "w") as f:
             f.write("*.txt\r\n!nested/n.txt\r\n")
-        compare("ignore:edge_rules", [FD, "."], [FND, "."], root)
+        compare("ignore:edge_rules", [FD, "."], [FND, "--mode=fd", "."], root)
         compare("ignore:edge_rules_norg",
                 [FD, "--no-require-git", "."],
-                [FND, "--no-require-git", "."], root)
+                [FND, "--mode=fd", "--no-require-git", "."], root)
 
         # custom --ignore-file (low precedence; relative to search root)
         custom = os.path.join(helper, "custom.ignore")
@@ -395,15 +529,15 @@ def test_ignore_edges():
             f.write("*.log\n!keep.log\n")
         compare("ignore:ignore_file",
                 [FD, "--ignore-file", custom, "."],
-                [FND, "--ignore-file", custom, "."], root)
+                [FND, "--mode=fd", "--ignore-file", custom, "."], root)
         compare("ignore:ignore_file_sub",
                 [FD, "--ignore-file", custom, ".", "a/x"],
-                [FND, "--ignore-file", custom, ".", "a/x"], root)
+                [FND, "--mode=fd", "--ignore-file", custom, ".", "a/x"], root)
         with open(custom, "w") as f:
             f.write("a/*.log\n")
         compare("ignore:ignore_file_relative_pattern",
                 [FD, "--ignore-file", custom, "."],
-                [FND, "--ignore-file", custom, "."], root)
+                [FND, "--mode=fd", "--ignore-file", custom, "."], root)
 
         # Precedence: local .gitignore overrides low-precedence custom file.
         prec = os.path.join(root, "prec")
@@ -416,7 +550,7 @@ def test_ignore_edges():
             f.write("*.log\n")
         compare("ignore:custom_precedence",
                 [FD, "--ignore-file", custom, "."],
-                [FND, "--ignore-file", custom, "."], root)
+                [FND, "--mode=fd", "--ignore-file", custom, "."], root)
 
         # Nested git repository boundary:
         # outer .gitignore does not apply inside nested repo, outer .ignore does.
@@ -434,10 +568,10 @@ def test_ignore_edges():
                         "nested/keep.log", "nested/keep.tmp"]:
                 open(os.path.join(nested, rel), "wb").close()
             compare("ignore:nested_repo",
-                    [FD, "."], [FND, "."], nested)
+                    [FD, "."], [FND, "--mode=fd", "."], nested)
             compare("ignore:nested_repo_norg",
                     [FD, "--no-require-git", "."],
-                    [FND, "--no-require-git", "."], nested)
+                    [FND, "--mode=fd", "--no-require-git", "."], nested)
         finally:
             shutil.rmtree(nested, ignore_errors=True)
 
@@ -451,7 +585,7 @@ def test_ignore_edges():
                 f.write("*.log\n")
             for rel in ["x.log", "a.txt", "sub/y.log"]:
                 open(os.path.join(wt, rel), "wb").close()
-            compare("ignore:git_file", [FD, "."], [FND, "."], wt)
+            compare("ignore:git_file", [FD, "."], [FND, "--mode=fd", "."], wt)
         finally:
             shutil.rmtree(wt, ignore_errors=True)
 
@@ -470,14 +604,14 @@ def test_ignore_edges():
             open(os.path.join(nogit, "d.txt"), "wb").close()
             env = {"HOME": home, "XDG_CONFIG_HOME": os.path.join(home, ".config")}
             compare("ignore:global_xdg_in_git",
-                    [FD, "."], [FND, "."], repo, env_a=env, env_b=env)
+                    [FD, "."], [FND, "--mode=fd", "."], repo, env_a=env, env_b=env)
             compare("ignore:global_xdg_no_require_git",
                     [FD, "--no-require-git", "."],
-                    [FND, "--no-require-git", "."], nogit,
+                    [FND, "--mode=fd", "--no-require-git", "."], nogit,
                     env_a=env, env_b=env)
             compare("ignore:global_xdg_outside_git",
-                    [FD, "."], [FND, "."], nogit, env_a=env, env_b=env)
-            r = run([FND, "--no-global-ignore-file", "--no-require-git", "."],
+                    [FD, "."], [FND, "--mode=fd", "."], nogit, env_a=env, env_b=env)
+            r = run([FND, "--mode=fd", "--no-global-ignore-file", "--no-require-git", "."],
                     nogit, env)
             report(r.returncode == 0 and out_lines(r) == [b"c.tmp", b"d.txt"],
                    "ignore:no_global_ignore_file",
@@ -492,7 +626,7 @@ def test_ignore_edges():
             open(os.path.join(nogit, "keep.log"), "wb").close()
             compare("ignore:core_excludes_file",
                     [FD, "--no-require-git", "."],
-                    [FND, "--no-require-git", "."], nogit,
+                    [FND, "--mode=fd", "--no-require-git", "."], nogit,
                     env_a=env, env_b=env)
         finally:
             shutil.rmtree(home, ignore_errors=True)
@@ -520,7 +654,7 @@ def test_concurrency_stress():
                 open(os.path.join(dp, f"x{j}.c"), "wb").close()
 
         # Reference output with default shard chunk.
-        ref = run([FND, "-j", "4", "."], stress)
+        ref = run([FND, "--mode=fd", "-j", "4", "."], stress)
         ref_lines = out_lines(ref)
         report(ref.returncode == 0 and len(ref_lines) == nfiles + 30 * 20 + 30 + 1,
                "stress:reference_count",
@@ -530,7 +664,7 @@ def test_concurrency_stress():
         detail = []
         for chunk in ("17", "64", "512"):
             for rep in range(2):
-                r = run([FND, "-j", "4", "."], stress,
+                r = run([FND, "--mode=fd", "-j", "4", "."], stress,
                         {"FND_SHARD_CHUNK": chunk})
                 if r.returncode != 0 or out_lines(r) != ref_lines:
                     ok = False
@@ -552,7 +686,7 @@ def test_concurrency_stress():
         # Early termination via max-results must be repeatable and bounded.
         mr_ok = True
         for rep in range(12):
-            r = run([FND, "-j", "4", "--max-results", "50"], stress,
+            r = run([FND, "--mode=fd", "-j", "4", "--max-results", "50"], stress,
                     {"FND_SHARD_CHUNK": "17"})
             if r.returncode != 0 or len(r.stdout.splitlines()) != 50:
                 mr_ok = False
@@ -563,7 +697,7 @@ def test_concurrency_stress():
         # graceful handler, or -SIGINT if it arrived before handler install).
         # Under ASan, a graceful exit also runs leak checking.
         if nfiles >= 1000:
-            p = subprocess.Popen([FND, "-j", "4", "-S", "+0b"],
+            p = subprocess.Popen([FND, "--mode=fd", "-j", "4", "-S", "+0b"],
                                  cwd=stress, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.PIPE)
             time.sleep(0.001)
@@ -668,7 +802,7 @@ def test_random_tree_diff():
                 ["--no-require-git"], ["-a", "-t", "d"], ["-S", "+0b"],
             ]
             for i, q in enumerate(fd_queries):
-                compare(f"random:{seed}:fd:{i}", [FD] + q, [FND] + q, root)
+                compare(f"random:{seed}:fd:{i}", [FD] + q, [FND, "--mode=fd"] + q, root)
         if FIND:
             find_queries = [
                 [".", "-name", "*.c"],
@@ -723,23 +857,23 @@ def test_p2_features():
                 ("changed_within_date", ["--changed-within", "2020-01-01", "."]),
             ]
             for name, args in fd_cases:
-                compare(f"p2:fd:{name}", [FD] + args, [FND] + args, root)
+                compare(f"p2:fd:{name}", [FD] + args, [FND, "--mode=fd"] + args, root)
             compare("p2:fd:exec_x_plain",
                     [FD, "-t", "f", "a.txt", "-x", "echo"],
-                    [FND, "-t", "f", "a.txt", "-x", "echo"], root)
+                    [FND, "--mode=fd", "-t", "f", "a.txt", "-x", "echo"], root)
             compare("p2:fd:exec_x_placeholder",
                     [FD, "-t", "f", "a.txt", "-x", "echo", "PRE", "{}", "POST"],
-                    [FND, "-t", "f", "a.txt", "-x", "echo", "PRE", "{}", "POST"],
+                    [FND, "--mode=fd", "-t", "f", "a.txt", "-x", "echo", "PRE", "{}", "POST"],
                     root)
             def toks(res):
                 return sorted(res.stdout.split())
             r1 = run([FD, "-t", "f", ".", "-X", "echo", "PRE", "{}", "POST"], root)
-            r2 = run([FND, "-t", "f", ".", "-X", "echo", "PRE", "{}", "POST"], root)
+            r2 = run([FND, "--mode=fd", "-t", "f", ".", "-X", "echo", "PRE", "{}", "POST"], root)
             report(r1.returncode == r2.returncode == 0 and toks(r1) == toks(r2),
                    "p2:fd:exec_X_placeholder",
                    f"fd={r1.stdout[:200]!r} fnd={r2.stdout[:200]!r}")
             r1 = run([FD, "-t", "f", ".", "--batch-size", "2", "-X", "echo"], root)
-            r2 = run([FND, "-t", "f", ".", "--batch-size", "2", "-X", "echo"], root)
+            r2 = run([FND, "--mode=fd", "-t", "f", ".", "--batch-size", "2", "-X", "echo"], root)
             report(r1.returncode == r2.returncode == 0 and
                    toks(r1) == toks(r2),
                    "p2:fd:exec_X_batch_size",
@@ -747,7 +881,7 @@ def test_p2_features():
             if os.path.isdir("/dev"):
                 compare("p2:fd:one_file_system",
                         [FD, "--one-file-system", "-t", "d", "-d", "1", ".", "/dev"],
-                        [FND, "--one-file-system", "-t", "d", "-d", "1", ".", "/dev"],
+                        [FND, "--mode=fd", "--one-file-system", "-t", "d", "-d", "1", ".", "/dev"],
                         root)
 
         if FIND:
@@ -941,19 +1075,19 @@ def test_p3_features():
                 shutil.rmtree(db, ignore_errors=True)
 
         # fd extension options
-        r = run([FND, "--format", "{}|{/}|{//}|{/.}", "-t", "f", ".", "."], root)
+        r = run([FND, "--mode=fd", "--format", "{}|{/}|{//}|{/.}", "-t", "f", ".", "."], root)
         report(r.returncode == 0 and
                b"./d1/d2/c.txt|c.txt|./d1/d2|c" in r.stdout,
                "p3:fd_format", f"out={r.stdout[:300]!r}")
-        r = run([FND, "--list-details", "-t", "f", ".", root], root)
+        r = run([FND, "--mode=fd", "--list-details", "-t", "f", ".", root], root)
         report(r.returncode == 0 and b"a.txt" in r.stdout and b"-rw" in r.stdout,
                "p3:fd_list_details",
                f"rc={r.returncode} out={r.stdout[:300]!r} err={r.stderr[:500]!r}")
-        r = run([FND, "--hyperlink=always", "-t", "f", ".", root], root)
+        r = run([FND, "--mode=fd", "--hyperlink=always", "-t", "f", ".", root], root)
         report(r.returncode == 0 and b"\x1b]8;;file://" in r.stdout and
                b"\x1b]8;;\x1b\\" in r.stdout,
                "p3:fd_hyperlink", f"out={r.stdout[:200]!r}")
-        r = run([FND, "--strip-cwd-prefix=always", ".", root], root)
+        r = run([FND, "--mode=fd", "--strip-cwd-prefix=always", ".", root], root)
         report(r.returncode != 0 and b"cannot be used with" in r.stderr,
                "p3:fd_strip_conflict", f"rc={r.returncode} err={r.stderr!r}")
 
@@ -962,7 +1096,7 @@ def test_p3_features():
         os.makedirs(big)
         for i in range(12000):
             open(os.path.join(big, f"p{i:05d}"), "wb").close()
-        for name, cmd in [("fd", [FND, ".", "bigpipe"]),
+        for name, cmd in [("fd", [FND, "--mode=fd", ".", "bigpipe"]),
                           ("find", [FND, "bigpipe", "-type", "f"])]:
             p = subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE,
                                  stderr=subprocess.DEVNULL)
@@ -979,26 +1113,44 @@ def test_p3_features():
 
 
 def main():
+    global FD
     print(f"fnd: {FND}")
-    print(f"fd (bundled): {FD}")
-    if not (os.path.isfile(FD) and os.access(FD, os.X_OK)):
-        report(False, "required:bundled_fd_executable",
-               f"bundled fd missing or not executable: {FD}")
-        print("\n0 passed, 1 failed")
-        return 1
-    try:
-        fv = subprocess.run([FD, "--version"], stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, timeout=30)
-    except Exception as e:
-        report(False, "required:bundled_fd_runs", f"{FD}: {e}")
-        print("\n0 passed, 1 failed")
-        return 1
-    if fv.returncode != 0 or b"fd " not in fv.stdout:
-        report(False, "required:bundled_fd_runs",
-               f"rc={fv.returncode} out={fv.stdout[:200]!r} "
-               f"err={fv.stderr[:200]!r}")
-        print("\n0 passed, 1 failed")
-        return 1
+    print(f"fd: {FD or '(not found; use --fd PATH or FND_TEST_FD to enable fd differential tests)'}")
+    if FD:
+        if not (os.path.isfile(FD) and os.access(FD, os.X_OK)):
+            if FD_EXPLICIT:
+                report(False, "required:fd_executable",
+                       f"fd missing or not executable: {FD}")
+                print("\n0 passed, 1 failed")
+                return 1
+            print(f"note: fd reference disabled (not executable: {FD})",
+                  flush=True)
+            FD = None
+        else:
+            try:
+                fv = subprocess.run([FD, "--version"], stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, timeout=30)
+            except Exception as e:
+                if FD_EXPLICIT:
+                    report(False, "required:fd_runs", f"{FD}: {e}")
+                    print("\n0 passed, 1 failed")
+                    return 1
+                print(f"note: fd reference disabled ({FD}: {e})", flush=True)
+                FD = None
+            else:
+                if fv.returncode != 0 or b"fd " not in fv.stdout:
+                    if FD_EXPLICIT:
+                        report(False, "required:fd_runs",
+                               f"rc={fv.returncode} out={fv.stdout[:200]!r} "
+                               f"err={fv.stderr[:200]!r}")
+                        print("\n0 passed, 1 failed")
+                        return 1
+                    print(f"note: fd reference disabled ({FD} --version failed)",
+                          flush=True)
+                    FD = None
+    else:
+        print("note: fd not found; skipping fd differential tests "
+              "(use --fd PATH or FND_TEST_FD)", flush=True)
     root = tempfile.mkdtemp(prefix="fnd_it_")
     try:
         build_tree(root)
@@ -1040,11 +1192,11 @@ def main():
             ]
             for name, args in fd_cases:
                 env_b = {"FND_SHARD_CHUNK": "37"} if name == "shard" else None
-                compare(f"fd:{name}", [FD] + args, [FND] + args, root, env_b=env_b)
+                compare(f"fd:{name}", [FD] + args, [FND, "--mode=fd"] + args, root, env_b=env_b)
             # NUL-separated output
-            compare("fd:print0", [FD, "-0"], [FND, "-0"], root, nul=True)
+            compare("fd:print0", [FD, "-0"], [FND, "--mode=fd", "-0"], root, nul=True)
             compare("fd:print0_dirs", [FD, "-0", "-t", "d"],
-                    [FND, "-0", "-t", "d"], root, nul=True)
+                    [FND, "--mode=fd", "-0", "-t", "d"], root, nul=True)
         else:
             print("SKIP fd comparisons (fd not installed)")
 
@@ -1094,13 +1246,13 @@ def main():
             print("SKIP find comparisons (find not installed)")
 
         # max-results is deterministic even under threads
-        r = run([FND, "--max-results", "5"], root)
+        r = run([FND, "--mode=fd", "--max-results", "5"], root)
         report(r.returncode == 0 and len(r.stdout.splitlines()) == 5,
                "max_results",
                f"rc={r.returncode} lines={len(r.stdout.splitlines())}")
 
         # Stats: pure name matching should never stat.
-        r = run([FND, "-g", "*.c", "--stats"], root)
+        r = run([FND, "--mode=fd", "-g", "*.c", "--stats"], root)
         st = stats_from(r.stderr.decode("utf-8", "replace"))
         report(st.get("statx_sync") == "0" and st.get("statx_uring_req") == "0",
                "stats:no_stat_on_name_match", f"stats={st}")
@@ -1110,7 +1262,7 @@ def main():
                "stats:phase_timing_fields", f"stats={st}")
 
         # JSON stats via environment variable (also works without --stats).
-        r = run([FND, "-g", "*.c"], root, {"FND_STATS_JSON": "1"})
+        r = run([FND, "--mode=fd", "-g", "*.c"], root, {"FND_STATS_JSON": "1"})
         err = r.stderr.decode("utf-8", "replace")
         jm = re.search(r"fnd stats-json: (\{.*\})", err)
         try:
@@ -1120,31 +1272,31 @@ def main():
         report(jstats is not None and jstats.get("threads") >= 1 and
                "phase_scan_ms" in jstats and "utilization_pct" in jstats,
                "stats:json_output", f"stderr={err[:300]!r}")
-        r = run([FND, "-g", "*.c"], root, {"FND_DEBUG": "1"})
+        r = run([FND, "--mode=fd", "-g", "*.c"], root, {"FND_DEBUG": "1"})
         err = r.stderr.decode("utf-8", "replace")
         report(r.returncode == 0 and "fnd debug: start" in err and
                "fnd debug: done" in err,
                "stats:debug_log", f"stderr={err[:300]!r}")
 
         # SIMD literal-prefilter path must match the scalar fallback exactly.
-        r_simd = run([FND, "-g", "*.c", ".", "matrix"], root) if os.path.isdir(os.path.join(root, "matrix")) else None
+        r_simd = run([FND, "--mode=fd", "-g", "*.c", ".", "matrix"], root) if os.path.isdir(os.path.join(root, "matrix")) else None
         if r_simd is not None:
-            r_scalar = run([FND, "-g", "*.c", ".", "matrix"], root,
+            r_scalar = run([FND, "--mode=fd", "-g", "*.c", ".", "matrix"], root,
                            {"FND_SIMD": "0"})
             report(out_lines(r_simd) == out_lines(r_scalar),
                    "simd:scalar_equivalence",
                    f"rc={r_simd.returncode}/{r_scalar.returncode}")
-        r_rx = run([FND, "^src_.*\\.c$", "--stats"], root)
-        r_rx0 = run([FND, "^src_.*\\.c$", "--stats"], root,
+        r_rx = run([FND, "--mode=fd", "^src_.*\\.c$", "--stats"], root)
+        r_rx0 = run([FND, "--mode=fd", "^src_.*\\.c$", "--stats"], root,
                     {"FND_SIMD": "0"})
         report(out_lines(r_rx) == out_lines(r_rx0),
                "simd:regex_prefilter_equivalence",
                f"rc={r_rx.returncode}/{r_rx0.returncode}")
 
         # Batched statx via io_uring and fallback produce identical output.
-        r1 = run([FND, "-S", "+0b", "--stats"], root,
+        r1 = run([FND, "--mode=fd", "-S", "+0b", "--stats"], root,
                  {"FND_URING_FORCE": "1"})
-        r2 = run([FND, "-S", "+0b", "--stats"], root,
+        r2 = run([FND, "--mode=fd", "-S", "+0b", "--stats"], root,
                  {"FND_NO_URING": "1", "FND_URING_FORCE": "1"})
         st1 = stats_from(r1.stderr.decode("utf-8", "replace"))
         st2 = stats_from(r2.stderr.decode("utf-8", "replace"))
@@ -1162,7 +1314,7 @@ def main():
                    "uring:batch_statx_mostly_batched", f"stats={st1}")
             # Small ring depth must split into multiple batches without
             # changing results.
-            rd = run([FND, "-S", "+0b", "--stats"], root,
+            rd = run([FND, "--mode=fd", "-S", "+0b", "--stats"], root,
                      {"FND_URING_DEPTH": "8", "FND_URING_FORCE": "1"})
             std = stats_from(rd.stderr.decode("utf-8", "replace"))
             report(rd.returncode == 0 and out_lines(rd) == out_lines(r1) and
@@ -1171,7 +1323,7 @@ def main():
                    "uring:depth_split",
                    f"stats={std}")
             # Invalid depth falls back to the default depth.
-            ri = run([FND, "-S", "+0b"], root,
+            ri = run([FND, "--mode=fd", "-S", "+0b"], root,
                      {"FND_URING_DEPTH": "bogus", "FND_URING_FORCE": "1"})
             report(ri.returncode == 0 and out_lines(ri) == out_lines(r1),
                    "uring:invalid_depth_env",
@@ -1179,7 +1331,7 @@ def main():
 
         # Sharding with small chunks should not drop or duplicate entries.
         if FD:
-            compare("shard:tiny_chunk", [FD, "."], [FND, "."], root,
+            compare("shard:tiny_chunk", [FD, "."], [FND, "--mode=fd", "."], root,
                     env_b={"FND_SHARD_CHUNK": "17"})
             compare("shard:find_mode", [FIND, ".", "-type", "f"],
                     [FND, ".", "-type", "f"], root,
@@ -1193,6 +1345,7 @@ def main():
         r = run([FND, "--definitely-invalid"], root)
         report(r.returncode != 0, "cli:invalid_option")
 
+        test_mode_and_find_fd_opts()
         test_edge_cases()
         test_color_alignment()
         test_long_paths()

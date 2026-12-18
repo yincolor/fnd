@@ -1,9 +1,25 @@
 # 从 fd / find 迁移到 fnd
 
-`fnd` 同时提供 fd 风格默认模式与 find 风格表达式模式，目标是在常用语义上兼容
-`fd 10.5` 与 GNU `find`，同时保持多线程遍历性能。
+`fnd` 默认使用 find 风格表达式模式，通过 `--mode=fd` 切换到 fd 风格模式
+（`--mode=find` 可显式指定 find 模式）。不再根据参数自动猜模式，也不做自动回退；
+模式不匹配的选项会直接报错并提示应使用的 `--mode`。
+
+目标是在常用语义上兼容 `fd 10.5` 与 GNU `find`，同时保持多线程遍历性能。
+
+## 模式选择
+
+| 调用 | 语义 |
+|---|---|
+| `fnd [PATH]... EXPRESSION` | 默认 find 模式，GNU find 默认值（包含隐藏项、不读忽略文件、输出根自身） |
+| `fnd --mode=find ...` | 显式 find 模式 |
+| `fnd --mode=fd ...` | fd 兼容模式（忽略隐藏项/忽略文件、默认正则等） |
+
+`--mode` 只接受 `fd` 或 `find`，不支持 `auto`；重复或非法取值报错。`--` 之后的
+`--mode` 不作为选项解析。
 
 ## fd 选项对照
+
+以下选项仅在 `--mode=fd` 下使用：
 
 | fd 用法 | fnd 支持 | 说明 |
 |---|---|---|
@@ -19,6 +35,18 @@
 | `-x/--exec`、`-X/--exec-batch`、`--batch-size` | 是 | 支持 `{}` 占位符、无占位符自动追加路径、`;` 终止模板 |
 | `--format`、`--list-details`、`--hyperlink`/`--hyperlinks` | 是 | `--format` 支持 `{}`/`{/}`/`{//}`/`{/.}`；`--list-details` 为内部 ls -l 风格（不调用外部 ls，日期本地化格式可能与 fd 略异）；超链接默认 never，`auto` 随颜色启用 |
 | `-x`/`-X` 输出顺序 | 非确定 | 与 fd 一样不保证并行执行顺序 |
+
+find 模式可选启用部分 fd 能力（默认仍保持 GNU find 行为）：
+
+| find 模式选项 | 说明 |
+|---|---|
+| `--no-hidden` | 排除隐藏项（默认包含） |
+| `--ignore` / `--no-ignore` | 启用/禁用 `.gitignore` 等忽略规则（默认禁用） |
+| `--ignore-file`、`--no-require-git`、`--no-ignore-parent`、`--no-global-ignore-file` | 忽略规则细项 |
+| `--color=auto\|always\|never` | find 模式默认 `never` |
+| `--format TEMPLATE`、`--list-details`、`--hyperlink[=WHEN]` | 仅作用于隐式默认打印；与显式 find 动作组合会报错 |
+| `--max-results N` | 结果数上限 |
+| `--batch-size N`、`--parallel-exec` | 并行化批量 `-exec ... +` / `-execdir ... +`（默认串行） |
 
 已知差异：`fd` 对不可读的既有根目录会静默返回 0；`fnd` 报告错误并返回非零（find 风格）。
 `--strip-cwd-prefix` 与显式 path 同时使用时与 fd 一样报参数冲突（退出码 2）。

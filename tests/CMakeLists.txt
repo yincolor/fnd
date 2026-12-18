@@ -12,8 +12,16 @@ add_test(NAME fuzz_smoke COMMAND test_fuzz)
 set_tests_properties(fuzz_smoke PROPERTIES TIMEOUT 120)
 
 if(Python3_Interpreter_FOUND)
+  set(FND_TEST_FD "" CACHE FILEPATH "Path to fd executable for integration tests")
+  if(NOT FND_TEST_FD AND DEFINED ENV{FND_TEST_FD})
+    set(FND_TEST_FD "$ENV{FND_TEST_FD}")
+  endif()
+  set(FND_INTEGRATION_ARGS $<TARGET_FILE:fnd>)
+  if(FND_TEST_FD)
+    list(APPEND FND_INTEGRATION_ARGS --fd ${FND_TEST_FD})
+  endif()
   add_test(NAME integration
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_integration.py
-                   $<TARGET_FILE:fnd>)
+                   ${FND_INTEGRATION_ARGS})
   set_tests_properties(integration PROPERTIES TIMEOUT 120)
 endif()

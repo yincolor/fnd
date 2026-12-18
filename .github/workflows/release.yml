@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            pkg-config \
+            liburing-dev \
+            libpcre2-dev \
+            libjemalloc-dev \
+            dpkg-dev \
+            rpm \
+            python3
+
+      - name: Verify tag matches project version
+        run: |
+          version="$(sed -n 's/^project(fnd VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)"
+          tag="${GITHUB_REF_NAME#v}"
+          echo "project version: $version"
+          echo "tag version:     $tag"
+          if [ -z "$version" ] || [ "$version" != "$tag" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match CMakeLists project version $version" >&2
+            exit 1
+          fi
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Package DEB and RPM
+        run: |
+          cd build
+          cpack -G DEB
+          cpack -G RPM
+          ls -lh ./*.deb ./*.rpm
+
+      - name: Create or update GitHub Release with packages
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/*.deb
+            build/*.rpm
+          generate_release_notes: true
+          fail_on_unmatched_files: true

@@ -7,7 +7,7 @@
 
 ```bash
 # 默认 workloads（single/breadth/deep/ignore；不自动包含 test-files）
-python3 bench/bench.py --quick
+python3 bench/bench.py --quick --fd /path/to/fd
 
 # 只测手动指定的真实测试目录（不复制/解压，直接在该目录上测试）
 python3 bench/bench.py --workloads test-files --test-files-dir /path/to/extracted_dir \
@@ -84,10 +84,11 @@ python3 bench/bench.py --quick --profile --workloads single
 - `-j/--threads` 超过可用 CPU 数时 fnd 会封顶到可用 CPU，避免 4 vCPU 机器上的超订回退；
   实际 worker 数可看 `--stats` 的 `threads=`。可用 `FND_SIMD=0` 对比标量回退与默认
   运行时 SIMD 预过滤路径（输出应完全一致）。
-- 参考 `fd` 固定使用仓库内 `bench/fd/fd-v10.5.2-x86_64-unknown-linux-gnu/fd`；缺失、
-  不可执行或运行失败会直接使基准失败，不回退系统 fd。`--fd PATH` 仅保留作手工调试覆盖，
-  CI/测试不使用。GNU `find` 使用系统自带（PATH 中检测到可用 GNU findutils 才纳入对照）；
-  系统没有 GNU find 时自动禁用 find 对照并打印提示，不影响 fnd/fd 测试。
+- 参考 `fd` 通过 `--fd PATH` 指定可执行文件路径（推荐传入固定版本的 fd 10.5；仓库不再
+  捆带二进制）。未传 `--fd` 时自动在 PATH 中查找 `fd`/`fdfind`/`fd-find`；仍找不到则打印
+  提示并禁用 fd 对照，只运行 fnd（以及系统 `find`）。显式 `--fd PATH` 不存在、不可执行或
+  启动失败会直接使基准失败。GNU `find` 使用系统自带（PATH 中检测到可用 GNU findutils
+  才纳入对照）；系统没有 GNU find 时自动禁用 find 对照并打印提示，不影响 fnd/fd 测试。
 
 ## 环境与矩阵说明
 

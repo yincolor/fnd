@@ -10,7 +10,7 @@
 #include <stdatomic.h>
 #include <sys/stat.h>
 
-#define FND_VERSION "0.2.0"
+#define FND_VERSION "0.3.0"
 
 /* Entry classification shared across modules. */
 enum entry_kind {
@@ -63,6 +63,7 @@ struct options {
     bool depth_first;      /* find -depth */
     bool find_has_action;  /* explicit find action suppresses default print */
     uint32_t batch_size;   /* fd --batch-size (0 = unlimited) */
+    bool parallel_exec;    /* find --parallel-exec: parallelize batch exec */
     struct exec_spec *fd_exec; /* fd --exec / --exec-batch */
     int threads;           /* 0 = auto (physical cores) */
     int color_mode;        /* 0 auto, 1 always, 2 never */
