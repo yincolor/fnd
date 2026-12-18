@@ -530,16 +530,26 @@ struct fbuf {
 };
 
 static void fb_reserve(struct fbuf *b, size_t extra) {
-    if (b->n + extra + 1 <= b->cap)
+    if (b->n >= PTRDIFF_MAX || extra > PTRDIFF_MAX - b->n - 1)
+        abort();
+    size_t need = b->n + extra + 1;
+    if (need <= b->cap)
         return;
-    size_t nc = b->cap ? b->cap * 2 : 256;
-    while (nc < b->n + extra + 1)
+    size_t nc = b->cap ? b->cap : 256;
+    while (nc < need) {
+        if (nc > SIZE_MAX / 2) {
+            nc = need;
+            break;
+        }
         nc *= 2;
+    }
     b->p = xrealloc(b->p, nc);
     b->cap = nc;
 }
 
 static void fb_append(struct fbuf *b, const char *s, size_t n) {
+    if (n == 0)
+        return;
     fb_reserve(b, n);
     memcpy(b->p + b->n, s, n);
     b->n += n;
@@ -753,6 +763,19 @@ static void emit_action_bytes(struct eval_ctx *ctx, const char *data,
     } else if (ctx->emit_raw) {
         ctx->emit_raw(ctx, data, len);
     }
+}
+
+/* Emit path plus terminator in one logical record so concurrent -fprint/
+   -fprint0 actions cannot interleave path bytes with newline/NUL bytes. */
+static void emit_fprint_entry(struct eval_ctx *ctx, const char *file_path,
+                              char term) {
+    if (!ctx->emit_file)
+        return;
+    struct fbuf b = {0};
+    fb_append(&b, ctx->path, ctx->path_len);
+    fb_putc(&b, term);
+    ctx->emit_file(ctx, file_path, b.p, b.n);
+    free(b.p);
 }
 
 static void format_printf(struct eval_ctx *ctx, const char *fmt) {
@@ -1282,20 +1305,12 @@ static bool pred_eval(const struct pred *p, struct eval_ctx *ctx) {
             ctx->stats->outputs++;
         return true;
     case PRED_FPRINT:
-        ctx->emit_file ? ctx->emit_file(ctx, p->u.fout.path, ctx->path,
-                                        ctx->path_len)
-                       : (void)0;
-        ctx->emit_file ? ctx->emit_file(ctx, p->u.fout.path, "\n", 1)
-                       : (void)0;
+        emit_fprint_entry(ctx, p->u.fout.path, '\n');
         if (ctx->stats)
             ctx->stats->outputs++;
         return true;
     case PRED_FPRINT0:
-        ctx->emit_file ? ctx->emit_file(ctx, p->u.fout.path, ctx->path,
-                                        ctx->path_len)
-                       : (void)0;
-        ctx->emit_file ? ctx->emit_file(ctx, p->u.fout.path, "\0", 1)
-                       : (void)0;
+        emit_fprint_entry(ctx, p->u.fout.path, '\0');
         if (ctx->stats)
             ctx->stats->outputs++;
         return true;

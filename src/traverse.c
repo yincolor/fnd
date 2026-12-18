@@ -133,6 +133,7 @@ struct traverse_ctx {
     uint64_t now_sec;
     struct output_state out;
     pthread_mutex_t err_lock;
+    pthread_mutex_t file_out_lock;
     struct uring_global ug;
     char **root_disp_paths;
     size_t nroot_paths;
@@ -717,25 +718,34 @@ static void action_emit_file(struct eval_ctx *e, const char *path,
     if (!ae || !ae->w || !path || len == 0)
         return;
     struct worker *w = ae->w;
+    struct traverse_ctx *ctx = w->ctx;
+    int saved_err = 0;
+    /* Serialize each whole write record across workers so concurrent
+       -fprint/-fprintf actions to the same path cannot interleave, even if a
+       system call performs a partial write. */
+    pthread_mutex_lock(&ctx->file_out_lock);
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
     if (fd < 0) {
-        report_error(w->ctx, w, path, errno);
-        return;
-    }
-    const char *p = data;
-    size_t left = len;
-    while (left > 0) {
-        ssize_t wr = write(fd, p, left);
-        if (wr < 0) {
-            if (errno == EINTR)
-                continue;
-            report_error(w->ctx, w, path, errno);
-            break;
+        saved_err = errno;
+    } else {
+        const char *p = data;
+        size_t left = len;
+        while (left > 0) {
+            ssize_t wr = write(fd, p, left);
+            if (wr < 0) {
+                if (errno == EINTR)
+                    continue;
+                saved_err = errno;
+                break;
+            }
+            p += wr;
+            left -= (size_t)wr;
         }
-        p += wr;
-        left -= (size_t)wr;
+        close(fd);
     }
-    close(fd);
+    pthread_mutex_unlock(&ctx->file_out_lock);
+    if (saved_err)
+        report_error(ctx, w, path, saved_err);
 }
 
 static void action_quit(struct eval_ctx *e) {
@@ -2173,6 +2183,7 @@ int traverse_run(const struct options *opt) {
     ctx.cwd_str = getcwd(NULL, 0);
     gq_init(&ctx.gq);
     pthread_mutex_init(&ctx.err_lock, NULL);
+    pthread_mutex_init(&ctx.file_out_lock, NULL);
     pthread_mutex_init(&ctx.wake_lock, NULL);
     pthread_cond_init(&ctx.wake_cond, NULL);
     uring_global_init(&ctx.ug);
@@ -2302,6 +2313,7 @@ int traverse_run(const struct options *opt) {
     free(ctx.root_disp_paths);
     free(ctx.cwd_str);
     pthread_mutex_destroy(&ctx.delete_lock);
+    pthread_mutex_destroy(&ctx.file_out_lock);
     pthread_mutex_destroy(&ctx.err_lock);
     pthread_cond_destroy(&ctx.wake_cond);
     pthread_mutex_destroy(&ctx.wake_lock);

@@ -10,7 +10,7 @@
 #include <stdatomic.h>
 #include <sys/stat.h>
 
-#define FND_VERSION "0.4.0"
+#define FND_VERSION "0.4.1"
 
 /* Entry classification shared across modules. */
 enum entry_kind {

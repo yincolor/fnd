@@ -1,6 +1,6 @@
 # fnd — 多线程目录遍历引擎
 
-本仓库是多线程目录遍历引擎的 C 语言实现（当前版本 0.4.0；变更见 `CHANGELOG.md`）。
+本仓库是多线程目录遍历引擎的 C 语言实现（当前版本 0.4.1；变更见 `CHANGELOG.md`）。
 目标是在 Linux 上提供比 `fd` / `find` 更低系统调用开销、更优并行调度的目录遍历能力，同时保持
 与两者良好的命令行兼容性。
 
@@ -272,24 +272,24 @@ DEB 通过 `dpkg-shlibdeps` 生成动态库依赖（`libc6`、`libjemalloc2`、`
 
 `dist/` 与 `*.deb`/`*.rpm` 已加入 `.gitignore`，属于本地构建产物或 GitHub Releases 附件，
 不随源码仓库提交。CPack 流程已在 0.2.0 验证过（`dist/fnd_0.2.0_amd64.deb`、
-`dist/fnd-0.2.0-1.x86_64.rpm`）；0.4.0 可按同样方式生成并用 `dpkg-deb -c` / `rpm -qpl`
+`dist/fnd-0.2.0-1.x86_64.rpm`）；0.4.1 可按同样方式生成并用 `dpkg-deb -c` / `rpm -qpl`
 核对文件清单与 staging 安装一致。
 
 GitHub Release 自动打包由 `.github/workflows/release.yml` 处理：推送版本 tag（例如
-`v0.4.0`）时，工作流会校验 tag 与 CMakeLists.txt 中的项目版本一致，编译并运行测试，
+`v0.4.1`）时，工作流会校验 tag 与 CMakeLists.txt 中的项目版本一致，编译并运行测试，
 再通过 CPack 生成 DEB/RPM 附加到该 tag 的 GitHub Release：
 
 ```bash
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.4.1
+git push origin v0.4.1
 ```
 
 也可以为已存在的 tag 手动触发打包（适合 tag 先于工作流推送、或需要重新生成产物的情况）：
-在 GitHub Actions 页面选择 `Release` 工作流点击 `Run workflow` 并填写 tag（如 `v0.4.0`），
+在 GitHub Actions 页面选择 `Release` 工作流点击 `Run workflow` 并填写 tag（如 `v0.4.1`），
 或使用 GitHub CLI：
 
 ```bash
-gh workflow run release.yml -f tag=v0.4.0
+gh workflow run release.yml -f tag=v0.4.1
 ```
 
 工作流会 checkout 指定 tag、校验 CMake 项目版本、重新构建/测试，然后将 DEB/RPM 上传为

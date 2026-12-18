@@ -389,7 +389,8 @@ static void test_ignore(void) {
     close(dirfd);
     char cmd[600];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
-    (void)system(cmd);
+    int rm_rc = system(cmd);
+    CHECK(rm_rc == 0);
 }
 
 static void test_queue_single(void) {

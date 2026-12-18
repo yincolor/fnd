@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## v0.4.1（构建警告与并行 -fprint 竞态修复）
+
+- 修复 `expr.c` 输出缓冲 `fb_reserve`/`fb_append` 长度溢出保护，消除 GCC `-O3 +
+  _FORTIFY_SOURCE` 下 `-Wstringop-overflow` 编译警告；`test_unit.c` 检查 `system()`
+  返回值，消除 `warn_unused_result` 警告。
+- 修复多线程 `-fprint`/`-fprint0` 并发写同一文件时路径与换行/终止符交错导致输出损坏：
+  路径与终止符合并为单次 emit，并为文件动作增加互斥锁保护完整写入。
+- 版本号升至 0.4.1（CMake、`FND_VERSION`、man page 与 README）。
+
 ## v0.4.0（默认线程性能修复与 Release 打包流程补全）
 
 - **默认线程数改为可用逻辑 CPU 数**：`traverse.c` 自动线程数从 `physical_cores()` 改为
