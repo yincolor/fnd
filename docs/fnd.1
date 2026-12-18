@@ -1,0 +1,234 @@
+.TH FND 1 "2026-12-18" "fnd 0.2.0" "User Commands"
+.SH NAME
+fnd \- multithreaded fd/find-compatible directory traversal engine
+.SH SYNOPSIS
+.B fnd
+[\fIOPTIONS\fR] [\fIPATTERN\fR] [\fIPATH\fR...]
+.br
+.B fnd
+[\fIOPTIONS\fR] [\fIPATH\fR...] \fIEXPRESSION\fR
+.SH DESCRIPTION
+.B fnd
+is a multithreaded directory traversal tool with an fd-compatible default mode
+and a find-compatible expression mode.  It batches \fBgetdents64\fR(2) reads,
+uses Chase-Lev-style work stealing, prunes ignored directories early, and uses
+io_uring batched \fBstatx\fR(2) when metadata is required (with transparent
+synchronous fallback).
+.SH FD-STYLE OPTIONS
+.TP
+.BR -H ", " --hidden
+Show hidden entries.
+.TP
+.BR -I ", " --no-ignore
+Do not respect ignore files.
+.TP
+.BR -u ", " --unrestricted
+Show hidden entries and disable ignore files.
+.TP
+.BR -g ", " --glob
+Match PATTERN as a glob.
+.TP
+.BR -F ", " --fixed-strings
+Match PATTERN as a literal substring.
+.TP
+.BR -e ", " --extension " " \fIEXT\fR
+Filter by extension (repeatable).
+.TP
+.BR -E ", " --exclude " " \fIGLOB\fR
+Exclude paths matching GLOB (repeatable).
+.TP
+.BR -t ", " --type " " \fITYPE\fR
+Filter by type: f d l x e s p b c.
+.TP
+.BR -d ", " --max-depth " " \fIN\fR
+Maximum depth.
+.TP
+.B --min-depth \fIN\fR
+Minimum depth.
+.TP
+.BR -p ", " --full-path
+Match the pattern against the full display path.
+.TP
+.BR -a ", " --absolute-path
+Print absolute paths.
+.TP
+.BR -L ", " --follow
+Follow symbolic links.
+.TP
+.BR -i ", " --ignore-case
+Case-insensitive matching.
+.TP
+.BR -s ", " --case-sensitive
+Case-sensitive matching.
+.TP
+.BR -0 ", " --print0
+Terminate output with NUL.
+.TP
+.BR -j ", " --threads " " \fIN\fR
+Worker thread count (default: physical cores, capped at the number of
+available CPUs / CPU affinity mask to avoid oversubscription).
+.TP
+.BR -c ", " --color " " \fIWHEN\fR
+Color mode: auto, always, never.
+.TP
+.BR -S ", " --size " " \fISPEC\fR
+Size filter, e.g. +10k, -1M, 0b.
+.TP
+.B --changed-within \fIDATE|DUR\fR
+Modified after DATE or within duration DUR.  Aliases: \fB--changed-after\fR,
+\fB--newer\fR.
+.TP
+.B --changed-before \fIDATE|DUR\fR
+Modified before DATE or older than duration DUR.  Aliases:
+\fB--changed-older-than\fR, \fB--older\fR.
+.TP
+.B --owner \fIUSER[:GROUP]\fR
+Filter by owner and/or group; names or numeric IDs; prefix a side with ! to
+exclude it.
+.TP
+.B --and \fIPATTERN\fR
+Additional required pattern (repeatable).
+.TP
+.B --prune
+Do not descend into directories that match the search criteria.
+.TP
+.B --one-file-system
+Do not descend into a different filesystem than the starting point.
+.TP
+.B --strip-cwd-prefix[=auto|always|never]
+Control the leading ./ prefix of relative output paths.  Like fd, combining this
+option with an explicit PATH argument is a usage error.
+.TP
+.BR -x ", " --exec " " \fICMD\fR...
+Run CMD for each result ({} is replaced with the path).  Consumes arguments
+until the end of the command line or a literal ; terminator.
+.TP
+.BR -X ", " --exec-batch " " \fICMD\fR...
+Run CMD once with all result paths (or batches selected by --batch-size).
+.TP
+.B --batch-size \fIN\fR
+Maximum number of paths per --exec-batch invocation (0 = unlimited).
+.TP
+.B --format \fITEMPLATE\fR
+Print results using TEMPLATE with fd placeholders {} (path), {/} (basename),
+{//} (parent), {/.} (basename without extension); {{ and }} escape braces.
+.TP
+.BR -l ", " --list-details
+Print detailed ls -l style metadata (internal implementation, localized date).
+.TP
+.BR --hyperlink [=auto|always|never] ", " --hyperlinks [=auto|always|never]
+Emit OSC 8 file:// hyperlinks around paths.  Default never; auto only when color
+is enabled.
+.TP
+.B --max-results \fIN\fR
+Stop after N results.
+.TP
+.B --no-require-git
+Respect .gitignore rules even outside a git repository.
+.TP
+.B --no-ignore-parent
+Do not read ignore files from parent directories.
+.TP
+.B --ignore-file \fIPATH\fR
+Add a custom gitignore-format file (repeatable, low precedence).
+.TP
+.B --no-global-ignore-file
+Do not read global git ignore files.
+.TP
+.BR -q ", " --quiet
+Suppress error messages.
+.TP
+.B --stats
+Print traversal statistics to stderr.  \fBFND_STATS_JSON=1\fR selects single-line
+JSON output; \fBFND_DEBUG=1\fR enables debug logging.
+.SH FIND-STYLE EXPRESSION
+Predicates:
+.BR -name ", " -iname ", " -path ", " -ipath ", " -type ", " -size ", "
+.BR -mtime ", " -mmin ", " -perm ", " -empty ", " -newer ", " -newermt ", "
+.BR -newerXY ", " -links ", " -inum ", " -samefile ", " -regex ", " -iregex ,
+and boolean operators \fB!\fR/\fB-not\fR, \fB-a/-and\fR, \fB-o/-or\fR,
+parentheses.  -newerXY supports candidate fields a/c/m and reference fields
+a/c/m/B (birth time) or t (date/time).
+.PP
+Traversal controls:
+.BR -maxdepth ", " -mindepth ", " -xdev ", " -mount ", " -prune ", " -depth ,
+.BR -files0-from " " \fIFILE\fR (or \fI-\fR for stdin).
+.PP
+Actions:
+.BR -print ", " -print0 ", " -printf " " \fIFMT\fR, " -ls ", " -delete ", "
+.BR -quit ", " -fprint " " \fIFILE\fR, " -fprint0 " " \fIFILE\fR, "
+.BR -fprintf " " \fIFILE FMT\fR, " -exec " " \fICMD ... ;|+\fR, "
+.BR -execdir " " \fICMD ... ;|+\fR.
+Explicit actions suppress the implicit default print.  -execdir ... + groups
+pending arguments per directory.  With -depth, directories (including roots)
+are evaluated strictly after their children.
+.SH IGNORE RULES
+By default fnd honors \fI.gitignore\fR (inside git repositories unless
+--no-require-git), \fI.ignore\fR, \fI.fdignore\fR, \fI.git/info/exclude\fR,
+parent ignore files, global git ignore (core.excludesFile or
+$XDG_CONFIG_HOME/git/ignore), and --ignore-file entries.  Ignore files are
+opened lazily based on directory entries to avoid syscalls in directories without
+them.
+.SH ENVIRONMENT
+.TP
+.B FND_NO_URING=1
+Force the synchronous statx path.
+.TP
+.B FND_URING_FORCE=1
+Use io_uring statx batching even on tmpfs/ramfs (by default those filesystems use
+synchronous statx because it is faster for hot small-file workloads).
+.TP
+.B FND_URING_DEPTH=\fIN\fR
+io_uring ring depth (4..4096, default 64).
+.TP
+.B FND_SHARD_CHUNK=\fIN\fR
+Directory sharding chunk size (default 16384).
+.TP
+.B FND_STATS=1
+Equivalent to --stats.
+.TP
+.B FND_STATS_JSON=1
+Emit single-line JSON statistics to stderr.
+.TP
+.B FND_DEBUG=1
+Emit debug diagnostics to stderr (including detected SIMD dispatch mode).
+.TP
+.B FND_SIMD=0
+Force the scalar fallback for literal prefilter/ASCII case-insensitive
+matching instead of runtime-dispatched AVX2 (the default on x86-64 is auto;
+this is useful for differential testing/benchmarking).
+.TP
+.B FND_RANDOM_SEED=\fIN\fR
+Seed for the integration test randomized differential tree.
+.SH EXIT STATUS
+0 on success; 1 on traversal/usage errors or EPIPE in fd mode; 128+signal when
+interrupted by SIGINT or SIGTERM.  In find mode SIGPIPE retains GNU find
+behavior (terminated by SIGPIPE, shell status 141).  Explicit actions such as
+-quit exit with status 0 unless an error occurred; non-zero -exec status affects
+predicate truth only, matching GNU find.
+.SH EXAMPLES
+.PP
+Find C files while pruning build directories:
+.PP
+.nf
+fnd -e c --prune build .
+fnd . -name build -prune -o -name '*.c' -print
+.fi
+.PP
+Delete log files and list matching metadata:
+.PP
+.nf
+fnd . -name '*.log' -delete
+fnd . -name '*.c' -printf '%p %s bytes\\n'
+.fi
+.PP
+Run a command per result or once in batches:
+.PP
+.nf
+fnd -e txt -x wc -l {}
+fnd -e txt -X tar czf out.tgz
+.fi
+.SH SEE ALSO
+.BR find (1),
+.BR fd (1),
+.BR gitignore (5)

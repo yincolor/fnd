@@ -1,0 +1,74 @@
+#compdef fnd
+_fnd() {
+  _arguments -s -S \
+    '(-H --hidden)'{-H,--hidden}'[show hidden entries]' \
+    '(-I --no-ignore)'{-I,--no-ignore}'[do not respect ignore files]' \
+    '(-u --unrestricted)'{-u,--unrestricted}'[show hidden and ignore nothing]' \
+    '(-g --glob)'{-g,--glob}'[match pattern as glob]' \
+    '(-F --fixed-strings)'{-F,--fixed-strings}'[match literal substring]' \
+    '*-e+[filter by extension]:extension:' \
+    '*--extension=[filter by extension]:extension:' \
+    '*-E+[exclude glob]:glob:' \
+    '*--exclude=[exclude glob]:glob:' \
+    '(-t --type)'{-t,--type}'[filter by type]:type:(f d l x e s p b c)' \
+    '(-d --max-depth)'{-d,--max-depth}'[maximum depth]:depth:' \
+    '--min-depth=[minimum depth]:depth:' \
+    '(-p --full-path)'{-p,--full-path}'[match full path]' \
+    '(-a --absolute-path)'{-a,--absolute-path}'[print absolute paths]' \
+    '(-L --follow)'{-L,--follow}'[follow symlinks]' \
+    '(-i --ignore-case)'{-i,--ignore-case}'[case-insensitive]' \
+    '(-s --case-sensitive)'{-s,--case-sensitive}'[case-sensitive]' \
+    '(-0 --print0)'{-0,--print0}'[NUL-terminated output]' \
+    '(-j --threads)'{-j,--threads}'[worker threads]:threads:' \
+    '(-c --color)'{-c,--color}'[color mode]:mode:(auto always never)' \
+    '(-S --size)'{-S,--size}'[size filter]:spec:' \
+    '--max-results=[stop after N results]:N:' \
+    '--owner=[owner/group filter]:spec:' \
+    '*--and=[additional required pattern]:pattern:' \
+    '--prune[do not descend into matched directories]' \
+    '--one-file-system[stay on starting filesystem]' \
+    '--strip-cwd-prefix=-[strip ./ prefix]:when:(auto always never)' \
+    '--changed-within=[modified within]:date or duration:' \
+    '--changed-before=[modified before]:date or duration:' \
+    '--newer=[alias for changed-within]:date or duration:' \
+    '--older=[alias for changed-before]:date or duration:' \
+    '*--ignore-file=[custom ignore file]:file:_files' \
+    '--no-global-ignore-file[disable global git ignore]' \
+    '--no-require-git[respect gitignore outside repositories]' \
+    '--no-ignore-parent[do not read parent ignore files]' \
+    '(-q --quiet)'{-q,--quiet}'[suppress errors]' \
+    '--stats[print statistics]' \
+    '(-x --exec)'{-x,--exec}'[run command per result]:command:_command_names' \
+    '(-X --exec-batch)'{-X,--exec-batch}'[run command with all results]:command:_command_names' \
+    '--batch-size=[exec-batch batch size]:N:' \
+    '--format=[print results with template]:template:' \
+    '(-l --list-details)'{-l,--list-details}'[detailed listing]' \
+    '--hyperlink=-[hyperlink mode]:when:(auto always never)' \
+    '--hyperlinks=-[hyperlink mode]:when:(auto always never)' \
+    '-name[basename glob]:glob:' \
+    '-iname[case-insensitive basename glob]:glob:' \
+    '-path[path glob]:glob:' \
+    '-type[entry type]:type:(f d l p s b c)' \
+    '-size[size spec]:spec:' \
+    '-newer[newer than file]:file:_files' \
+    '-newermt[newer than date]:date:' \
+    '-newerXY[newer timestamp comparison]:file:_files' \
+    '-fprint[write paths to file]:file:_files' \
+    '-fprint0[write NUL-separated paths to file]:file:_files' \
+    '-fprintf[write formatted output to file]:file:_files' \
+    '-links[link count]:N:' \
+    '-inum[inode number]:N:' \
+    '-samefile[same file]:file:_files' \
+    '-prune[do not descend]' \
+    '-delete[delete matched entries]' \
+    '-quit[stop traversal]' \
+    '-printf[format output]:format:' \
+    '-ls[long listing]' \
+    '-exec[execute command]:command:' \
+    '-execdir[execute command in entry dir]:command:' \
+    '-files0-from[read NUL-separated roots]:file:_files' \
+    '-xdev[stay on filesystem]' \
+    '-depth[process directories after contents]' \
+    '*:path:_files'
+}
+_fnd "$@"
