@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(fnd VERSION 0.4.1 LANGUAGES C)
+project(fnd VERSION 0.4.2 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -72,7 +72,7 @@ install(FILES completions/_fnd
         DESTINATION ${CMAKE_INSTALL_DATADIR}/zsh/site-functions)
 install(FILES completions/fnd.fish
         DESTINATION ${CMAKE_INSTALL_DATADIR}/fish/vendor_completions.d)
-install(FILES README.md docs/MIGRATION.md LICENSE
+install(FILES README.md docs/MIGRATION.md docs/memory-safety-guide.md LICENSE
         DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES bench/README.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/bench)

@@ -587,7 +587,21 @@ static void record_hlink(struct worker *w, const char *path, size_t len) {
     char open[1024];
     int on = snprintf(open, sizeof(open), "\x1b]8;;file://%s%s\x1b\\",
                       ctx->hostname, abs);
-    append_out_bytes(w, open, on > 0 ? (size_t)on : 0);
+    if (on > 0) {
+        if ((size_t)on < sizeof(open)) {
+            append_out_bytes(w, open, (size_t)on);
+        } else {
+            /* snprintf truncated: grow to the exact required size so the
+               full OSC-8 URL is emitted without reading past `open`. */
+            char *big = xmalloc((size_t)on + 1);
+            int n2 = snprintf(big, (size_t)on + 1,
+                              "\x1b]8;;file://%s%s\x1b\\",
+                              ctx->hostname, abs);
+            if (n2 > 0)
+                append_out_bytes(w, big, (size_t)n2);
+            free(big);
+        }
+    }
     append_out_bytes(w, path, len);
     append_out_bytes(w, "\x1b]8;;\x1b\\", 7);
     char term = ctx->out.print0 ? '\0' : '\n';
@@ -1246,9 +1260,12 @@ static void flush_deferred_evals(struct traverse_ctx *ctx) {
     qsort(ctx->defers, ctx->ndefers, sizeof(*ctx->defers),
           deferred_eval_cmp);
     for (size_t i = 0; i < ctx->ndefers; i++) {
-        if (stop_requested(ctx))
-            break;
         struct deferred_eval *d = &ctx->defers[i];
+        if (stop_requested(ctx)) {
+            free(d->fs_path);
+            free(d->disp_path);
+            continue;
+        }
         const char *name = path_basename(d->disp_path);
         struct action_env aenv = { w };
         const char *root_disp = ".";

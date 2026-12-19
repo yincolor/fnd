@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## v0.4.2（内存安全问题修复与预防指南）
+
+- 修复 `record_hlink` 对 `snprintf` 返回值的误用：长路径配合 OSC-8 超链接时发生栈缓冲区
+  越界读；截断场景改用堆缓冲区输出完整 URL。
+- 修复 fd 模式 `-S/--size` 符号链接判定中的 stack-use-after-scope：将 `struct statx tstx`
+  提升到有效作用域，避免悬空栈指针。
+- 修复 `-depth` 延迟求值在 `--max-results`、`-quit` 或信号提前停止时的路径字符串泄漏。
+- 修复 `parse_duration_seconds` 累加有符号溢出，以及 `-printf` 宽度解析整数溢出和超大宽度
+  输出膨胀；非法时长现在返回参数错误。
+- 修复 find 模式 `-mmin` 单位判断错误（按分钟而非天计算）。
+- 新增 `docs/memory-safety-guide.md`：整理内存安全编码规范、sanitizer/静态分析/Valgrind
+  流程、测试矩阵、CI 门禁、性能基线与本次案例复盘；安装文档同步收录。
+- 验证：Release、ASan/UBSan、clang ASan（use-after-scope）与 TSan CTest 全部通过，TSan
+  0 告警；`bench/bench.py --quick --check-baseline` 无性能回退，`bench/bench_02.py` 仍快于 fd。
+- 版本号升至 0.4.2（CMake、`FND_VERSION`、man page 与 README）。
+
 ## v0.4.1（构建警告与并行 -fprint 竞态修复）
 
 - 修复 `expr.c` 输出缓冲 `fb_reserve`/`fb_append` 长度溢出保护，消除 GCC `-O3 +

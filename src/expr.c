@@ -827,14 +827,22 @@ static void format_printf(struct eval_ctx *ctx, const char *fmt) {
         }
         bool left = false;
         int width = 0;
+        bool width_overflow = false;
+        const int max_width = 1 << 20;
         while (*f == '-' || *f == '+' || *f == ' ' || *f == '#' || *f == '0') {
             if (*f == '-') left = true;
             f++;
         }
         while (*f >= '0' && *f <= '9') {
-            width = width * 10 + (*f - '0');
+            int d = *f - '0';
+            if (width_overflow || width > (max_width - d) / 10)
+                width_overflow = true;
+            else
+                width = width * 10 + d;
             f++;
         }
+        if (width_overflow)
+            width = 0;
         if (*f == '.') {
             f++;
             while (*f >= '0' && *f <= '9') f++;
@@ -1159,13 +1167,15 @@ static bool pred_eval(const struct pred *p, struct eval_ctx *ctx) {
         return (pp->u.type.kind_mask & KIND_BIT(ctx->kind)) != 0;
     }
     case PRED_SIZE: {
+        /* Keep this outside the inner block: `target_used` may point here
+           after the block ends and is read below. */
+        struct statx tstx;
         const struct statx *target_used = NULL;
         if (p->u.size.files_only) {
             if (ctx->kind != KIND_FILE && ctx->kind != KIND_SYMLINK)
                 return false;
             if (ctx->kind == KIND_SYMLINK) {
                 if (ctx->dirfd >= 0 && ctx->stat_name) {
-                    struct statx tstx;
                     const struct statx *tst = NULL;
                     if (ctx->target_valid) {
                         tst = ctx->target_stx;

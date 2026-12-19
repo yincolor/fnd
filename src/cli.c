@@ -725,7 +725,7 @@ static struct expr *fp_parse_primary(struct find_parser *fp) {
             fp_error(fp, "invalid %s argument: %s", tok, arg);
             return NULL;
         }
-        uint64_t unit = (tok[2] == 'i') ? 60 : 86400;
+        uint64_t unit = (strcmp(tok, "-mmin") == 0) ? 60 : 86400;
         return expr_pred(pred_age(cmp, val, unit, true));
     }
     if (strcmp(tok, "-perm") == 0) {

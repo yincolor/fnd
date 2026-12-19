@@ -318,9 +318,10 @@ int64_t parse_duration_seconds(const char *s, bool *ok) {
         }
         if (v > (unsigned long long)(INT64_MAX / mult))
             return 0;
-        total += (int64_t)v * mult;
-        if (total < 0)
+        int64_t add = (int64_t)v * mult;
+        if (total > INT64_MAX - add)
             return 0;
+        total += add;
     }
     *ok = true;
     return total;
