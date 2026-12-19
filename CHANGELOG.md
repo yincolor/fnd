@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## v0.5.0（fd 模式错误与退出码语义对齐）
+
+- fd 模式遍历错误改为遵循 fd 约定：不可访问的既有根目录与子目录静默跳过，不输出 stderr、
+  不计入错误，退出码保持 0；find 模式保持报告错误并返回非零。
+- fd 模式搜索根按 fd 风格校验：缺失或非目录根输出
+  `[fd error]: Search path "..." is not a directory.`；无有效根时再输出
+  `[fd error]: No valid search paths given.` 并返回 1；多个根中仅部分无效时跳过无效根、
+  继续遍历有效根并返回 0。
+- 集成测试更新并新增与真实 fd 的差分用例：不可读根（rc=0、无 stderr）、不可读子目录、
+  多个根中部分缺失。
+- 文档同步：README 的 fd 兼容细节与测试说明、`docs/MIGRATION.md` 的错误/退出码约定、
+  man page 的 EXIT STATUS。
+- 版本号升至 0.5.0（CMake、`FND_VERSION`、man page、README 与 Release 工作流示例）。
+
 ## v0.4.2（内存安全问题修复与预防指南）
 
 - 修复 `record_hlink` 对 `snprintf` 返回值的误用：长路径配合 OSC-8 超链接时发生栈缓冲区

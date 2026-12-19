@@ -1,4 +1,4 @@
-.TH FND 1 "2026-12-19" "fnd 0.4.2" "User Commands"
+.TH FND 1 "2026-12-19" "fnd 0.5.0" "User Commands"
 .SH NAME
 fnd \- multithreaded fd/find-compatible directory traversal engine
 .SH SYNOPSIS
@@ -240,8 +240,11 @@ this is useful for differential testing/benchmarking).
 .B FND_RANDOM_SEED=\fIN\fR
 Seed for the integration test randomized differential tree.
 .SH EXIT STATUS
-0 on success; 1 on traversal/usage errors or EPIPE in fd mode; 128+signal when
-interrupted by SIGINT or SIGTERM.  In find mode SIGPIPE retains GNU find
+0 on success; 1 on traversal/usage errors or EPIPE; 128+signal when
+interrupted by SIGINT or SIGTERM.  In fd mode, inaccessible existing
+roots/subdirectories are skipped silently and do not affect the exit status
+(matching fd), while invalid search roots yield status 1 when no valid roots
+remain.  In find mode SIGPIPE retains GNU find
 behavior (terminated by SIGPIPE, shell status 141).  Explicit actions such as
 -quit exit with status 0 unless an error occurred; non-zero -exec status affects
 predicate truth only, matching GNU find.

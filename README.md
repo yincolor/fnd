@@ -1,6 +1,6 @@
 # fnd — 多线程目录遍历引擎
 
-本仓库是多线程目录遍历引擎的 C 语言实现（当前版本 0.4.2；变更见 `CHANGELOG.md`）。
+本仓库是多线程目录遍历引擎的 C 语言实现（当前版本 0.5.0；变更见 `CHANGELOG.md`）。
 目标是在 Linux 上提供比 `fd` / `find` 更低系统调用开销、更优并行调度的目录遍历能力，同时保持
 与两者良好的命令行兼容性。
 
@@ -100,7 +100,9 @@ fd 兼容细节：
 - 隐式根 `.` 时输出不带 `./` 前缀；显式传入 `.` 或使用 `-0` 时保留 `./`（与 fd 10.5 一致）
 - `--full-path` 匹配路径包含 `./` 前缀（隐式根时）或按显式根的显示路径，与 fd 一致
 - 颜色转义逐字节对齐 fd 10.5，支持规则颜色、setuid/setgid/sticky/other-writable 及 `LS_COLORS`
-- 遇到无法访问的根/目录时报告到 stderr 并返回非零退出码（find 风格；fd 对不可读既有根会静默返回 0）
+- 遍历错误遵循各模式约定：find 模式把无法访问的根/目录报告到 stderr 并返回非零退出码；
+  fd 模式静默跳过不可访问的既有根/子目录并返回 0。无效搜索根（缺失或非目录）在 fd 模式下
+  按 fd 风格报告 `[fd error]: Search path ... is not a directory.`，无有效根时返回 1
 - 路径超过 `PATH_MAX` 的深层目录通过目录 fd 链 `openat` 遍历，输出与条件匹配继续使用动态长路径字符串
 - 管道关闭（EPIPE）：fd 模式忽略 SIGPIPE、立即停止遍历并返回 1；find 模式保留默认 SIGPIPE
   行为（由信号终止，shell 状态 141），与 GNU find 一致
@@ -213,7 +215,7 @@ ctest --test-dir build --output-on-failure
   缺失、不可执行或运行失败直接失败，未找到 fd 时跳过 fd 差分测试并打印提示；
   覆盖隐藏/忽略/反选/锚定/目录限定、fd 与 find 两套 CLI 语义、`-0`、`-L` 环检测、
   分片、io_uring 与同步回退一致性、纯名称匹配零 stat、max-results、错误选项，
-  以及 `FND_SIMD=0` 与默认 SIMD 的 glob/regex 输出等价、非 UTF-8、超 PATH_MAX 长路径、不可读目录退出码、`-P/-H/-L` 根符号链接、
+  以及 `FND_SIMD=0` 与默认 SIMD 的 glob/regex 输出等价、非 UTF-8、超 PATH_MAX 长路径、不可读根/目录在 fd 与 find 模式下的错误与退出码语义、`-P/-H/-L` 根符号链接、
   颜色/LS_COLORS 逐字节对齐、忽略规则边界/嵌套仓库/全局忽略、分片与并发压力、
   `--max-results` 与 `SIGINT` 取消、固定随机种子目录树差分、随机 fuzz/属性冒烟等测试
 
@@ -272,24 +274,24 @@ DEB 通过 `dpkg-shlibdeps` 生成动态库依赖（`libc6`、`libjemalloc2`、`
 
 `dist/` 与 `*.deb`/`*.rpm` 已加入 `.gitignore`，属于本地构建产物或 GitHub Releases 附件，
 不随源码仓库提交。CPack 流程已在 0.2.0 验证过（`dist/fnd_0.2.0_amd64.deb`、
-`dist/fnd-0.2.0-1.x86_64.rpm`）；0.4.2 可按同样方式生成并用 `dpkg-deb -c` / `rpm -qpl`
+`dist/fnd-0.2.0-1.x86_64.rpm`）；0.5.0 可按同样方式生成并用 `dpkg-deb -c` / `rpm -qpl`
 核对文件清单与 staging 安装一致。
 
 GitHub Release 自动打包由 `.github/workflows/release.yml` 处理：推送版本 tag（例如
-`v0.4.2`）时，工作流会校验 tag 与 CMakeLists.txt 中的项目版本一致，编译并运行测试，
+`v0.5.0`）时，工作流会校验 tag 与 CMakeLists.txt 中的项目版本一致，编译并运行测试，
 再通过 CPack 生成 DEB/RPM 附加到该 tag 的 GitHub Release：
 
 ```bash
-git tag v0.4.2
-git push origin v0.4.2
+git tag v0.5.0
+git push origin v0.5.0
 ```
 
 也可以为已存在的 tag 手动触发打包（适合 tag 先于工作流推送、或需要重新生成产物的情况）：
-在 GitHub Actions 页面选择 `Release` 工作流点击 `Run workflow` 并填写 tag（如 `v0.4.2`），
+在 GitHub Actions 页面选择 `Release` 工作流点击 `Run workflow` 并填写 tag（如 `v0.5.0`），
 或使用 GitHub CLI：
 
 ```bash
-gh workflow run release.yml -f tag=v0.4.2
+gh workflow run release.yml -f tag=v0.5.0
 ```
 
 工作流会 checkout 指定 tag、校验 CMake 项目版本、重新构建/测试，然后将 DEB/RPM 上传为

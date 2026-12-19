@@ -48,7 +48,10 @@ find 模式可选启用部分 fd 能力（默认仍保持 GNU find 行为）：
 | `--max-results N` | 结果数上限 |
 | `--batch-size N`、`--parallel-exec` | 并行化批量 `-exec ... +` / `-execdir ... +`（默认串行） |
 
-已知差异：`fd` 对不可读的既有根目录会静默返回 0；`fnd` 报告错误并返回非零（find 风格）。
+错误/退出码约定：fd 模式与 fd 对齐——不可读的既有根目录与子目录被静默跳过，不输出错误、
+返回 0；搜索根缺失或不是目录时按 fd 风格报告 `[fd error]: Search path ... is not a directory.`，
+多个根中仅部分无效时继续遍历有效根并返回 0，无有效根时报告 `No valid search paths given.`
+并返回 1。find 模式保持报告无法访问的根/目录并返回非零。
 `--strip-cwd-prefix` 与显式 path 同时使用时与 fd 一样报参数冲突（退出码 2）。
 管道关闭时 fd 模式返回 1 并立即停止（不因 SIGPIPE 终止），与 fd 风格对齐；find 模式保留
 GNU find 的 SIGPIPE 行为（退出状态 141）。
@@ -81,7 +84,8 @@ GNU find 的 SIGPIPE 行为（退出状态 141）。
 ## 行为与性能提示
 
 - 输出顺序：多线程遍历不保证顺序；脚本需要确定顺序时请自行排序。
-- 错误/退出码：遍历或用法错误返回非零；`find -exec` 非零退出状态按 find 语义作为谓词真假，
+- 错误/退出码：find 模式遍历或用法错误返回非零；fd 模式不可访问的根/目录静默跳过不改变
+  退出码（无效搜索根且无有效根时返回 1）。`find -exec` 非零退出状态按 find 语义作为谓词真假，
   不影响 fnd 自身退出码。
 - `--stats` 提供扫描/匹配/statx/输出阶段耗时、io_uring 回退计数、线程利用率与错误分类。
 - 冷/热缓存、线程扩展性与基线回归检查见 `bench/README.md`。

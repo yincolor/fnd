@@ -371,6 +371,15 @@ static void report_error(struct traverse_ctx *ctx, struct worker *w,
     pthread_mutex_unlock(&ctx->err_lock);
 }
 
+/* fd mode silently skips directories it cannot access (fd convention);
+   find mode reports them and makes the run fail. */
+static void report_dir_error(struct traverse_ctx *ctx, struct worker *w,
+                             const char *path, int err) {
+    if (!ctx->opt->find_mode && (err == EACCES || err == EPERM))
+        return;
+    report_error(ctx, w, path, err);
+}
+
 static char *join_buf_len(char **buf, size_t *cap, const char *dir, size_t dl,
                           const char *name, size_t nl, size_t *out_len) {
     size_t need = dl + nl + 4;
@@ -1642,10 +1651,11 @@ static void process_dens(struct worker *w, struct work_item *it, int dirfd,
                              (opt->follow ? 0 : O_NOFOLLOW);
                 pre_fd = openat(dirfd, name, cflags);
                 if (pre_fd < 0) {
-                    if (errno == EINTR && stop_requested(ctx))
+                    int err = errno;
+                    if (err == EINTR && stop_requested(ctx))
                         ;
                     else
-                        report_error(ctx, w, disp_entry, errno);
+                        report_dir_error(ctx, w, disp_entry, err);
                     ok = false;
                 }
             }
@@ -1684,7 +1694,7 @@ static void process_item(struct worker *w, struct work_item *it) {
         if (dirfd < 0) {
             const char *epath = (it->disp_path && *it->disp_path)
                                   ? it->disp_path : it->fs_path;
-            report_error(ctx, w, epath, errno);
+            report_dir_error(ctx, w, epath, errno);
             return;
         }
         struct ignore_set *set = it->ignore_loaded ? it->ignore : NULL;
@@ -1734,7 +1744,7 @@ static void process_item(struct worker *w, struct work_item *it) {
         }
         const char *epath = (it->disp_path && *it->disp_path) ? it->disp_path
                                                               : it->fs_path;
-        report_error(ctx, w, epath, err);
+        report_dir_error(ctx, w, epath, err);
         return;
     }
     w->stats.dirs_opened++;
@@ -1814,10 +1824,10 @@ static void process_item(struct worker *w, struct work_item *it) {
                 continue;
             if (measure)
                 w->stats.ns_scan += now_monotonic_ns() - t_scan0;
-            report_error(ctx, w,
-                         (it->disp_path && *it->disp_path) ? it->disp_path
-                                                           : it->fs_path,
-                         errno);
+            report_dir_error(ctx, w,
+                             (it->disp_path && *it->disp_path) ? it->disp_path
+                                                               : it->fs_path,
+                             errno);
             break;
         }
         w->stats.getdents_calls++;
@@ -2163,6 +2173,28 @@ static void debug_log(const char *fmt, ...) {
 }
 
 int traverse_run(const struct options *opt) {
+    /* fd mode rejects roots that are not directories up front, reports them
+       in fd style, and returns 1 only when no valid search path is left. */
+    if (!opt->find_mode) {
+        size_t valid = 0;
+        for (size_t i = 0; i < opt->nroots; i++) {
+            struct stat st;
+            if (stat(opt->roots[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+                valid++;
+                continue;
+            }
+            if (!opt->quiet)
+                fprintf(stderr,
+                        "[fd error]: Search path \"%s\" is not a directory.\n",
+                        opt->roots[i]);
+        }
+        if (valid == 0) {
+            if (!opt->quiet)
+                fprintf(stderr, "[fd error]: No valid search paths given.\n");
+            return 1;
+        }
+    }
+
     struct traverse_ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.opt = opt;
@@ -2227,6 +2259,11 @@ int traverse_run(const struct options *opt) {
     /* Initialize root tasks. */
     for (size_t i = 0; i < opt->nroots; i++) {
         const char *root = opt->roots[i];
+        if (!opt->find_mode) {
+            struct stat st;
+            if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode))
+                continue;
+        }
         char *fs_abs = lexical_abs(root);
         char *disp;
         if (opt->find_mode)

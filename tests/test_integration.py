@@ -330,12 +330,14 @@ def test_edge_cases():
                 compare("edge:unread_find_mode",
                         [FIND, ".", "-name", "*"],
                         [FND, ".", "-name", "*"], edge)
-            # fd silently ignores an unreadable existing root and returns 0;
-            # fnd reports the error and returns nonzero (find-like contract).
+            # fd silently ignores an unreadable existing root and returns 0.
             rf = run([FND, "--mode=fd", ".", "unread"], edge)
-            report(rf.returncode != 0 and not rf.stdout and rf.stderr,
+            report(rf.returncode == 0 and not rf.stdout and not rf.stderr,
                    "edge:unread_fd_root",
                    f"fnd_rc={rf.returncode} fnd_err={rf.stderr[:200]!r}")
+            if FD:
+                compare("edge:unread_fd_subdir",
+                        [FD, "-t", "d"], [FND, "--mode=fd", "-t", "d"], edge)
         if FIND:
             compare("edge:missing_root",
                     [FIND, "missing", "-name", "*"],
@@ -354,6 +356,9 @@ def test_edge_cases():
             compare("edge:missing_fd_root",
                     [FD, ".", "missing"],
                     [FND, "--mode=fd", ".", "missing"], edge)
+            compare("edge:missing_fd_partial_root",
+                    [FD, ".", "missing", "sub"],
+                    [FND, "--mode=fd", ".", "missing", "sub"], edge)
 
         # non-UTF-8 names
         bad = os.path.join(edge.encode(), b"badname")
