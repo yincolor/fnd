@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <time.h>
 #include <limits.h>
+#include <stdarg.h>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -54,6 +55,42 @@ void fnd_free(void *p) {
 #else
     free(p);
 #endif
+}
+
+int fnd_vasprintf(char **out, const char *fmt, va_list ap) {
+    va_list ap2;
+    va_copy(ap2, ap);
+#ifdef _WIN32
+    int n = _vscprintf(fmt, ap2);
+#else
+    int n = vsnprintf(NULL, 0, fmt, ap2);
+#endif
+    va_end(ap2);
+    if (n < 0) {
+        *out = NULL;
+        return -1;
+    }
+    char *buf = fnd_malloc((size_t)n + 1);
+    if (!buf) {
+        *out = NULL;
+        return -1;
+    }
+    int n2 = vsnprintf(buf, (size_t)n + 1, fmt, ap);
+    if (n2 < 0) {
+        fnd_free(buf);
+        *out = NULL;
+        return -1;
+    }
+    *out = buf;
+    return n2;
+}
+
+int fnd_asprintf(char **out, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int rc = fnd_vasprintf(out, fmt, ap);
+    va_end(ap);
+    return rc;
 }
 
 void *xmalloc(size_t n) {

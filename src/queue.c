@@ -20,7 +20,8 @@ void ws_destroy(struct ws_deque *q) {
 }
 
 static void ws_alloc_buf(struct ws_deque *q) {
-    q->buf = xmalloc(q->cap * sizeof(*q->buf));
+    q->buf = (_Atomic(struct work_item *) *)xmalloc(
+        q->cap * sizeof(*q->buf));
     for (size_t i = 0; i < q->cap; i++)
         atomic_init(&q->buf[i], NULL);
 }

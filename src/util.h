@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <string.h>
+#include <stdarg.h>
 
 #ifdef _WIN32
 #ifndef strtok_r
@@ -19,6 +20,8 @@ void *fnd_malloc(size_t n);
 void *fnd_calloc(size_t n, size_t sz);
 void *fnd_realloc(void *p, size_t n);
 void fnd_free(void *p);
+int fnd_vasprintf(char **out, const char *fmt, va_list ap);
+int fnd_asprintf(char **out, const char *fmt, ...);
 
 void *xmalloc(size_t n);
 void *xcalloc(size_t n, size_t sz);

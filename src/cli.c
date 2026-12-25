@@ -39,7 +39,7 @@ static char *fmt_err(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     char *buf = NULL;
-    if (vasprintf(&buf, fmt, ap) < 0)
+    if (fnd_vasprintf(&buf, fmt, ap) < 0)
         buf = xstrdup("invalid arguments");
     va_end(ap);
     return buf;
@@ -580,7 +580,7 @@ static void fp_error(struct find_parser *fp, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     char *msg = NULL;
-    if (vasprintf(&msg, fmt, ap) < 0)
+    if (fnd_vasprintf(&msg, fmt, ap) < 0)
         msg = xstrdup("invalid expression");
     va_end(ap);
     *fp->errmsg = msg;
@@ -737,7 +737,7 @@ static struct expr *fp_parse_primary(struct find_parser *fp) {
         if (!arg)
             return NULL;
         char *wrapped = NULL;
-        if (asprintf(&wrapped, "^(?:%s)$", arg) < 0)
+        if (fnd_asprintf(&wrapped, "^(?:%s)$", arg) < 0)
             return NULL;
         char *err = NULL;
         struct pred *p = pred_regex(true, wrapped, tok[1] == 'i', &err);
