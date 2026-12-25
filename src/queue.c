@@ -15,7 +15,7 @@ void ws_init(struct ws_deque *q, size_t cap) {
 }
 
 void ws_destroy(struct ws_deque *q) {
-    free(q->buf);
+    fnd_free(q->buf);
     q->buf = NULL;
 }
 

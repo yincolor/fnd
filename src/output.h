@@ -2,15 +2,14 @@
 #define FND_OUTPUT_H
 
 #include "fnd.h"
-#include <pthread.h>
+#include "plat/thread.h"
 #include <stdbool.h>
 #include <stddef.h>
 
 #define FND_COLOR_SLOTS 13
 
 struct output_state {
-    int fd;
-    pthread_mutex_t lock;
+    fnd_mutex_t lock;
     bool color;
     bool print0;
     _Atomic bool pipe_error;

@@ -9,8 +9,9 @@
 #include <stddef.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
+#include "plat/fs.h"
 
-#define FND_VERSION "0.5.0"
+#define FND_VERSION "1.0.0"
 
 /* Entry classification shared across modules. */
 enum entry_kind {
@@ -111,29 +112,28 @@ struct worker_stats {
 };
 
 static inline unsigned kind_from_dtype(unsigned char dt) {
-    /* Linux DT_* values */
     switch (dt) {
-    case 4:  return KIND_DIR;
-    case 8:  return KIND_FILE;
-    case 10: return KIND_SYMLINK;
-    case 12: return KIND_SOCKET;
-    case 1:  return KIND_PIPE;
-    case 6:  return KIND_BLOCK;
-    case 2:  return KIND_CHAR;
-    default: return KIND_UNKNOWN;
+    case FND_DT_DIR:     return KIND_DIR;
+    case FND_DT_REG:     return KIND_FILE;
+    case FND_DT_LNK:     return KIND_SYMLINK;
+    case FND_DT_SOCK:    return KIND_SOCKET;
+    case FND_DT_FIFO:    return KIND_PIPE;
+    case FND_DT_BLK:     return KIND_BLOCK;
+    case FND_DT_CHR:     return KIND_CHAR;
+    default:             return KIND_UNKNOWN;
     }
 }
 
 static inline unsigned kind_from_mode(unsigned mode) {
-    switch (mode & S_IFMT) {
-    case S_IFREG: return KIND_FILE;
-    case S_IFDIR: return KIND_DIR;
-    case S_IFLNK: return KIND_SYMLINK;
-    case S_IFSOCK: return KIND_SOCKET;
-    case S_IFIFO: return KIND_PIPE;
-    case S_IFBLK: return KIND_BLOCK;
-    case S_IFCHR: return KIND_CHAR;
-    default: return KIND_UNKNOWN;
+    switch (mode & FND_S_IFMT) {
+    case FND_S_IFREG:  return KIND_FILE;
+    case FND_S_IFDIR:  return KIND_DIR;
+    case FND_S_IFLNK:  return KIND_SYMLINK;
+    case FND_S_IFSOCK: return KIND_SOCKET;
+    case FND_S_IFIFO:  return KIND_PIPE;
+    case FND_S_IFBLK:  return KIND_BLOCK;
+    case FND_S_IFCHR:  return KIND_CHAR;
+    default:           return KIND_UNKNOWN;
     }
 }
 

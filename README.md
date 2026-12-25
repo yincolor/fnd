@@ -1,6 +1,6 @@
 # fnd — 多线程目录遍历引擎
 
-本仓库是多线程目录遍历引擎的 C 语言实现（当前版本 0.5.0；变更见 `CHANGELOG.md`）。
+本仓库是多线程目录遍历引擎的 C 语言实现（当前版本 1.0.0；变更见 `CHANGELOG.md`）。
 目标是在 Linux 上提供比 `fd` / `find` 更低系统调用开销、更优并行调度的目录遍历能力，同时保持
 与两者良好的命令行兼容性。
 
@@ -10,18 +10,37 @@
 
 依赖：
 
-- CMake >= 3.16、C 编译器（C11 / gnu11，已在 GCC 14 验证）
-- `liburing`（开发包，提供 `liburing.h` 与 `liburing` 库）
-- `PCRE2`（`libpcre2-8`，用于正则与 JIT）
-- `jemalloc`（链接 `libjemalloc`，接管全局分配器；自建 arena 为后续优化项）
-- `pthreads`
+- CMake >= 3.16、C11 编译器（已在 GCC 14 与 MSVC 2022 验证）
+- Linux：
+  - `liburing`（可选；默认检测到则启用 io_uring statx 批处理，否则使用同步回退）
+  - `PCRE2`（默认通过 FetchContent 源码构建 `pcre2-8` 静态库；可用
+    `-DFND_USE_SYSTEM_PCRE2=ON` 改用系统库）
+  - `jemalloc`（链接 `libjemalloc`，接管全局分配器；自建 arena 为后续优化项）
+  - `pthreads`
+- Windows / MSVC：
+  - Visual Studio 2022 17.5+（需要开启 `/std:c11` 与 `<stdatomic.h>` 原子操作支持；
+    CMake 会在配置阶段检查，不支持则直接报错）
+  - `PCRE2`（同样默认 FetchContent 源码构建）
+  - `mimalloc`（默认 FetchContent 源码构建静态库并用于运行时分配；
+    可用 `-DFND_USE_SYSTEM_MIMALLOC=ON` 改用系统库）
+  - 线程、信号、进程、用户/组、目录批读取、重解析点（符号链接）等由 `src/plat/`
+    下的 Win32 封装提供；不依赖 pthreads / liburing
+  - 默认使用静态 MSVC CRT（`-DFND_MSVC_STATIC_CRT=OFF` 可关闭）
 
-构建与测试：
+构建与测试（Linux）：
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+```
+
+构建（Windows / MSVC，x64）：
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+.\build\Release\fnd.exe --version
 ```
 
 默认启用运行时分派的 SIMD 字面量预过滤（x86-64 AVX2，自动检测 CPU，自带标量回退）；
@@ -39,11 +58,23 @@ cmake --build build-tsan -j
 ctest --test-dir build-tsan --output-on-failure
 ```
 
-CI（`.github/workflows/ci.yml`）在 Ubuntu 上运行 Release、ASan/UBSan、TSan 三套矩阵、
-benchmark 冒烟、安装 staging 与 completion 语法检查、DEB/RPM 打包产物检查；
-`schedule`/`workflow_dispatch` 触发的 nightly 任务额外运行基线观测、随机种子差分轮次及
-ASan/TSan 长时压力；真实测试目录基准需手动通过 `--test-files-dir DIR` 指定（仓库不包含
-测试归档或测试目录）。
+测试覆盖：
+
+- `tests/test_platform.c`：平台抽象层（路径/时间工具、文件与目录句柄、批量目录读取与
+  `d_type`、stat/fstat/readlink/unlink/rmdir/getcwd、线程/条件变量/once、进程启动/退出码/
+  chdir、信号安装、用户组回退、Windows UTF-8/UTF-16 路径与 errno 映射）。
+- `tests/test_unit.c`、`tests/test_fuzz.c`：匹配、表达式、忽略规则、工作队列等单元测试与
+  fuzz 冒烟。
+- `tests/test_integration.py`：fd/find 兼容性与随机差分测试（颜色对拍使用固定
+  `LS_COLORS` 调色板，避免不同 `fd` 版本默认颜色差异导致误报）。
+- `tests/test_win_smoke.py`：Windows 端到端冒烟（含空格/中文路径、fd/find 模式、ignore、
+  `-empty`/`-size`、`-files0-from`、`-delete`、`-exec`、符号链接权限不足时自动跳过）。
+
+CI（`.github/workflows/ci.yml`）包含：
+- Linux 矩阵：GCC/Clang、Debug/Release、io_uring 开/关、系统 PCRE2 与 FetchContent PCRE2，
+  运行完整 ctest（含显式 `fd`/`fdfind` 对拍）；
+- ASan/UBSan 与 TSan 构建测试；
+- Windows MSVC 构建并运行 `platform` 与 `win_smoke` 测试。
 
 ## 使用方式
 
@@ -174,7 +205,7 @@ fnd . -name '*.c' -exec echo {} + --batch-size 32 --parallel-exec
 | 匹配引擎 | `src/fastscan.c`、`src/glob.c`、`src/regex.c`、`src/expr.c` | 扩展名集合快路；glob 编译为 EXACT/PREFIX/SUFFIX/CONTAINS 快路，复杂模式走通用匹配器；字面量匹配走 `memchr`/`memmem` 与运行时 AVX2 大小写不敏感快路（标量 fallback）；正则使用 PCRE2 JIT，并在安全时用保守提取的必须字面量做预过滤；表达式 AND 子节点按代价排序短路 |
 | 属性条件与批量 statx | `src/expr.c`、`src/uring.c` | 当条件需要属性时，对一批 `getdents64` 结果批量提交 `IORING_OP_STATX`；每线程独立 ring（默认深度 64，可用 `FND_URING_DEPTH` 调整 4~4096）；启动探测，`EINVAL/EOPNOTSUPP/EPERM/ENOSYS` 无损降级同步 `statx`，失败时排空已提交 CQE 后销毁 ring；`FND_NO_URING=1` 强制同步路径 |
 | 输出管线 | `src/output.c` | 每线程延迟分配 256 KiB 缓冲，批量加锁 `write(2)`；支持 `-0`、fd 颜色/`LS_COLORS`、`--format`、`--list-details`、OSC 8 超链接；写失败 EPIPE 立即置停止标志 |
-| 资源与分配 | `CMakeLists.txt` | 链接 jemalloc；工作队列/路径/输出缓冲延迟分配并按需增长，减少空目录与小目录启动成本；统计计数线程本地累加后汇总 |
+| 资源与分配 | `CMakeLists.txt`、`cmake/Deps.cmake`、`src/util.c` | Linux 链接 jemalloc，Windows 使用 FetchContent 构建的 mimalloc（通过 `fnd_malloc`/`fnd_free` 封装调用）；工作队列/路径/输出缓冲延迟分配并按需增长，减少空目录与小目录启动成本；统计计数线程本地累加后汇总 |
 | 诊断统计 | `src/traverse.c` | `--stats` 或 `FND_STATS=1` 输出 getdents/statx/uring/剪枝/阶段耗时/线程利用率到 stderr |
 
 ### 与设计草案的工程取舍
@@ -187,8 +218,9 @@ fnd . -name '*.c' -exec echo {} + --batch-size 32 --parallel-exec
   会分别遍历）；不使用全局去重表，避免偏离 find 语义。
 - **正则引擎**：当前统一使用 PCRE2 JIT（find 风格的 `-regex` 会包装为整串匹配）；设计中的自建
   Thompson NFA/DFA 线性时间后端列为暂缓项（P3-16）。
-- **依赖策略**：继续使用系统 `liburing`、`PCRE2`、`jemalloc`；自建分配器/arena、自建 DFA 正则后端、
-  IO 压力背压列入暂缓项，不在当前阶段实施。
+- **依赖策略**：`PCRE2` 默认通过 FetchContent 源码静态构建（可切换系统库）；Linux 使用系统
+  `liburing`（可选，自动同步回退）与 `jemalloc`；Windows 使用 FetchContent 构建的静态
+  `mimalloc` 与 Win32 平台封装；自建分配器/arena、自建 DFA 正则后端、IO 压力背压列入暂缓项。
 - **io_uring openat 评估**：子目录 `openat` 已按 worker 并行且开销占比低；批量预打开会提前占用
   大量 fd 并增加 EMFILE 风险，当前不实现批量 openat，也不使用 `IORING_OP_GETDENTS`。
 - **P1/P3 性能优化**：忽略文件按目录项按需探测并延迟到首次出现目录项时准备（空目录不探测祖先）；
@@ -269,30 +301,33 @@ cpack -G RPM
 `/usr/share/bash-completion/completions/fnd`、zsh `_fnd`
 (`/usr/share/zsh/site-functions`)、fish `/usr/share/fish/vendor_completions.d/fnd.fish`、
 文档 `/usr/share/doc/fnd/{README.md,MIGRATION.md,memory-safety-guide.md,LICENSE,bench/README.md}`。
-DEB 通过 `dpkg-shlibdeps` 生成动态库依赖（`libc6`、`libjemalloc2`、`libpcre2-8-0`、
-`liburing2`）；RPM 声明 `liburing`/`pcre2`/`jemalloc` 及自动 ELF 依赖。
+DEB 通过 `dpkg-shlibdeps` 生成动态库依赖（`libc6`、`libjemalloc2`、`liburing2` 等；
+默认 PCRE2 为源码静态构建，不产生运行时 `libpcre2-8-0` 依赖）；RPM 声明
+`liburing`/`pcre2`/`jemalloc` 及自动 ELF 依赖（使用 `-DFND_USE_SYSTEM_PCRE2=ON` 时会
+实际依赖系统 `libpcre2-8-0`）。
 
 `dist/` 与 `*.deb`/`*.rpm` 已加入 `.gitignore`，属于本地构建产物或 GitHub Releases 附件，
 不随源码仓库提交。CPack 流程已在 0.2.0 验证过（`dist/fnd_0.2.0_amd64.deb`、
-`dist/fnd-0.2.0-1.x86_64.rpm`）；0.5.0 可按同样方式生成并用 `dpkg-deb -c` / `rpm -qpl`
+`dist/fnd-0.2.0-1.x86_64.rpm`）；1.0.0 可按同样方式生成并用 `dpkg-deb -c` / `rpm -qpl`
 核对文件清单与 staging 安装一致。
 
 GitHub Release 自动打包由 `.github/workflows/release.yml` 处理：推送版本 tag（例如
-`v0.5.0`）时，工作流会校验 tag 与 CMakeLists.txt 中的项目版本一致，编译并运行测试，
+`v1.0.0`）时，工作流会校验 tag 与 CMakeLists.txt 中的项目版本一致，编译并运行测试，
 再通过 CPack 生成 DEB/RPM 附加到该 tag 的 GitHub Release：
 
 ```bash
-git tag v0.5.0
-git push origin v0.5.0
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
 也可以为已存在的 tag 手动触发打包（适合 tag 先于工作流推送、或需要重新生成产物的情况）：
-在 GitHub Actions 页面选择 `Release` 工作流点击 `Run workflow` 并填写 tag（如 `v0.5.0`），
+在 GitHub Actions 页面选择 `Release` 工作流点击 `Run workflow` 并填写 tag（如 `v1.0.0`），
 或使用 GitHub CLI：
 
 ```bash
-gh workflow run release.yml -f tag=v0.5.0
+gh workflow run release.yml -f tag=v1.0.0
 ```
 
-工作流会 checkout 指定 tag、校验 CMake 项目版本、重新构建/测试，然后将 DEB/RPM 上传为
-工作流 artifact，并附加到该 tag 对应的 GitHub Release。
+工作流会 checkout 指定 tag、校验 CMake 项目版本，先在 `windows-latest` 上用 MSVC 构建
+`fnd.exe` 并打包为 `fnd-<version>-windows-x64.zip`，随后在 Ubuntu 上重新构建/测试并生成
+DEB/RPM，最后将这些产物一起上传为工作流 artifact 并附加到该 tag 对应的 GitHub Release。

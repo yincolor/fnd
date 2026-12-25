@@ -1,12 +1,13 @@
 # fnd 后续工作清单
 
-> 当前基线：**v0.2.0**。已完成核心遍历、工作窃取、动态分片、忽略引擎、PCRE2/glob 匹配、
+> 当前基线：**v1.0.0**。已完成核心遍历、工作窃取、动态分片、忽略引擎、PCRE2/glob 匹配、
 > io_uring 批量 statx、fd/find 双模式 CLI、P0 正确性/健壮性、P1 基准/可观测性/CI、
-> P2 功能扩展与打包，以及 bench 驱动的性能优化（大目录预分片并行、延迟 io_uring 探测、
-> tmpfs 自动同步 statx、热路径削减）和真实 `test_files` 数据基准。
+> P2 功能扩展与打包、Windows/MSVC 平台移植、依赖工程化（cmake/Deps.cmake）以及
+> bench 驱动的性能优化和真实 `test_files` 数据基准。
 > 详见 `CHANGELOG.md`、`bench/README.md`、`docs/MIGRATION.md`。
 >
-> 依赖决策：继续使用系统 `liburing`、`PCRE2`、`jemalloc`，暂不自建 io_uring 封装、
+> 依赖决策：Linux 继续使用系统 `liburing`（可选）、`jemalloc` 与源码构建的 `PCRE2`；
+> Windows 使用 FetchContent `mimalloc` 与 Win32 平台封装；暂不自建 io_uring 封装、
 > 正则引擎或内存分配器。仅在后续 profiling 证明依赖成为瓶颈时再重新评估。
 
 ## P0 — 正确性与健壮性（优先，已全部完成）
@@ -209,7 +210,8 @@
       changed-within、--and），非法参数/缺参数/OOM 路径；ignore 文件超长/二进制/NUL 边界。
 - [x] **泄漏与资源压力**：长时随机树遍历 + 并发动作 + TSan/ASan；确认无 fd/内存/子进程
       僵尸泄漏；批量 exec 大量任务/错误命令的行为。
-- [x] **平台说明**：当前依赖 Linux `getdents64`/io_uring；明确非 Linux/旧内核/容器无
+- [x] **平台说明**：Linux 依赖 `getdents64`/io_uring（同步回退）；Windows/MSVC 已通过
+      `src/plat` 原生封装支持；明确旧内核/容器无
       io_uring 权限下的行为与文档。
 
 ### 15. 工程化、打包与发布

@@ -625,12 +625,12 @@ static void test_uring(void) {
     bool uring_ok = uring_worker_init(&w, &g);
     if (uring_ok) {
         CHECK(atomic_load(&g.statx_ok));
-        struct statx out[20];
+        struct fnd_stat out[20];
         int errs[20];
         struct worker_stats st;
         memset(&st, 0, sizeof(st));
         int rc = uring_batch_statx(&w, &g, dirfd, names, 20,
-                                   AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT,
+                                   FND_STAT_NOFOLLOW | FND_STAT_NO_AUTOMOUNT,
                                    out, errs, &st);
         CHECK(rc == 0);
         CHECK(st.uring_fallbacks == 0);
@@ -669,7 +669,7 @@ static void test_uring(void) {
     struct uring_worker w3;
     memset(&w3, 0, sizeof(w3));
     CHECK(!uring_worker_init(&w3, &g3));
-    struct statx out3[1];
+    struct fnd_stat out3[1];
     int errs3[1];
     struct worker_stats st3;
     memset(&st3, 0, sizeof(st3));

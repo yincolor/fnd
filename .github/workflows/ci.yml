@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-release-uring-system-pcre
+            cc: gcc
+            build_type: Release
+            uring: 'ON'
+            pcre_system: 'ON'
+          - name: gcc-release-uring-off-fetch-pcre
+            cc: gcc
+            build_type: Release
+            uring: 'OFF'
+            pcre_system: 'OFF'
+          - name: clang-debug-uring-fetch-pcre
+            cc: clang
+            build_type: Debug
+            uring: 'ON'
+            pcre_system: 'OFF'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            clang \
+            cmake \
+            pkg-config \
+            liburing-dev \
+            libpcre2-dev \
+            libjemalloc-dev \
+            fd-find \
+            python3
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          BUILD_TYPE: ${{ matrix.build_type }}
+          URING: ${{ matrix.uring }}
+          PCRE_SYSTEM: ${{ matrix.pcre_system }}
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE="$BUILD_TYPE"
+          -DFND_ENABLE_IO_URING="$URING"
+          -DFND_USE_SYSTEM_PCRE2="$PCRE_SYSTEM"
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        run: |
+          fd_bin="$(command -v fd || command -v fdfind || true)"
+          echo "Using fd: $fd_bin"
+          ctest --test-dir build --output-on-failure -E integration
+          if [ -n "$fd_bin" ]; then
+            FND_TEST_FD="$fd_bin" ctest --test-dir build --output-on-failure -R integration
+          fi
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: asan-ubsan
+            flag: FND_ASAN
+          - name: tsan
+            flag: FND_TSAN
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            pkg-config \
+            liburing-dev \
+            libpcre2-dev \
+            libjemalloc-dev \
+            python3
+
+      - name: Configure
+        env:
+          FLAG: ${{ matrix.flag }}
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+          -D"${FLAG}"=ON -DFND_USE_SYSTEM_PCRE2=ON
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -E integration
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure (MSVC)
+        run: >
+          cmake -S . -B build
+          -G "Visual Studio 17 2022" -A x64
+          -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build (MSVC)
+        run: cmake --build build --config Release --parallel
+
+      - name: Test (MSVC)
+        run: ctest --test-dir build -C Release --output-on-failure

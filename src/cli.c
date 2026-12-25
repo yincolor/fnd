@@ -2,6 +2,7 @@
 #include "expr.h"
 #include "glob.h"
 #include "util.h"
+#include "plat/user.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -9,14 +10,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
-#include <pwd.h>
-#include <grp.h>
 #include <time.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <sys/sysmacros.h>
 
 /* ------------------------------------------------------------------ */
 /* Small dynamic string vector                                         */
@@ -36,8 +30,8 @@ static void sv_push(struct str_vec *sv, const char *s) {
 
 static void sv_free(struct str_vec *sv) {
     for (size_t i = 0; i < sv->n; i++)
-        free(sv->v[i]);
-    free(sv->v);
+        fnd_free(sv->v[i]);
+    fnd_free(sv->v);
     memset(sv, 0, sizeof(*sv));
 }
 
@@ -159,7 +153,7 @@ static bool parse_type_list(const char *s, uint32_t *mask, bool *want_exec,
             break;
         p = comma + 1;
     }
-    free(copy);
+    fnd_free(copy);
     return ok;
 }
 
@@ -351,11 +345,7 @@ static bool parse_uid_arg(const char *s, uint32_t *out) {
         *out = (uint32_t)v;
         return true;
     }
-    struct passwd *pw = getpwnam(s);
-    if (!pw)
-        return false;
-    *out = (uint32_t)pw->pw_uid;
-    return true;
+    return fnd_user_uid(s, out);
 }
 
 static bool parse_gid_arg(const char *s, uint32_t *out) {
@@ -364,11 +354,7 @@ static bool parse_gid_arg(const char *s, uint32_t *out) {
         *out = (uint32_t)v;
         return true;
     }
-    struct group *gr = getgrnam(s);
-    if (!gr)
-        return false;
-    *out = (uint32_t)gr->gr_gid;
-    return true;
+    return fnd_group_gid(s, out);
 }
 
 static struct pred *parse_owner_pred(const char *spec, char **errmsg) {
@@ -387,7 +373,7 @@ static struct pred *parse_owner_pred(const char *spec, char **errmsg) {
         if (*up) {
             if (!parse_uid_arg(up, &uid)) {
                 *errmsg = fmt_err("invalid owner user: %s", up);
-                free(copy);
+                fnd_free(copy);
                 return NULL;
             }
             uid_ok = true;
@@ -398,13 +384,13 @@ static struct pred *parse_owner_pred(const char *spec, char **errmsg) {
         if (*gp) {
             if (!parse_gid_arg(gp, &gid)) {
                 *errmsg = fmt_err("invalid owner group: %s", gp);
-                free(copy);
+                fnd_free(copy);
                 return NULL;
             }
             gid_ok = true;
         }
     }
-    free(copy);
+    fnd_free(copy);
     return pred_owner(uid_ok, uid, uid_neg, gid_ok, gid, gid_neg);
 }
 
@@ -427,13 +413,13 @@ static struct pred *parse_fd_time_pred(const char *spec, bool within,
 
 static bool read_files0_roots(const char *path, struct str_vec *roots,
                               char **errmsg) {
-    int fd;
+    fnd_handle fd;
     bool close_fd = false;
     if (strcmp(path, "-") == 0) {
-        fd = STDIN_FILENO;
+        fd = fnd_stdin_handle();
     } else {
-        fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
+        fd = fnd_file_open(path, FND_OPEN_RDONLY, 0);
+        if (!fnd_handle_valid(fd)) {
             *errmsg = fmt_err("cannot open -files0-from %s: %s", path,
                               strerror(errno));
             return false;
@@ -444,24 +430,24 @@ static bool read_files0_roots(const char *path, struct str_vec *roots,
     char *acc = NULL;
     size_t alen = 0, acap = 0;
     for (;;) {
-        ssize_t n = read(fd, buf, sizeof(buf));
+        long n = fnd_file_read(fd, buf, sizeof(buf));
         if (n < 0) {
             if (errno == EINTR)
                 continue;
             *errmsg = fmt_err("read error on -files0-from %s: %s", path,
                               strerror(errno));
-            free(acc);
-            if (close_fd) close(fd);
+            fnd_free(acc);
+            if (close_fd) fnd_handle_close(fd);
             return false;
         }
         if (n == 0)
             break;
-        for (ssize_t i = 0; i < n; i++) {
+        for (long i = 0; i < n; i++) {
             if (buf[i] == '\0') {
                 if (alen > 0) {
                     char *r = xstrndup(acc, alen);
                     sv_push(roots, r);
-                    free(r);
+                    fnd_free(r);
                 }
                 alen = 0;
             } else {
@@ -476,11 +462,11 @@ static bool read_files0_roots(const char *path, struct str_vec *roots,
     if (alen > 0) {
         char *r = xstrndup(acc, alen);
         sv_push(roots, r);
-        free(r);
+        fnd_free(r);
     }
-    free(acc);
+    fnd_free(acc);
     if (close_fd)
-        close(fd);
+        fnd_handle_close(fd);
     return true;
 }
 
@@ -755,10 +741,10 @@ static struct expr *fp_parse_primary(struct find_parser *fp) {
             return NULL;
         char *err = NULL;
         struct pred *p = pred_regex(true, wrapped, tok[1] == 'i', &err);
-        free(wrapped);
+        fnd_free(wrapped);
         if (!p) {
             fp_error(fp, "%s", err ? err : "invalid regex");
-            free(err);
+            fnd_free(err);
             return NULL;
         }
         return expr_pred(p);
@@ -790,16 +776,14 @@ static struct expr *fp_parse_primary(struct find_parser *fp) {
                 return NULL;
             }
         } else {
-            struct statx stx;
-            unsigned mask = STATX_BASIC_STATS |
-                            (y == 'B' ? STATX_BTIME : 0);
-            if (statx(AT_FDCWD, arg, 0, mask, &stx) != 0) {
+            struct fnd_stat stx;
+            if (fnd_stat_path(arg, 0, &stx) != 0) {
                 fp_error(fp, "cannot stat %s reference %s: %s", tok, arg,
                          strerror(errno));
                 return NULL;
             }
             if (y == 'B') {
-                if (!(stx.stx_mask & STATX_BTIME)) {
+                if (!(stx.stx_mask & FND_STAT_BTIME)) {
                     fp_error(fp, "%s reference has no birth time: %s", tok, arg);
                     return NULL;
                 }
@@ -836,13 +820,13 @@ static struct expr *fp_parse_primary(struct find_parser *fp) {
         const char *arg = fp_need(fp, tok);
         if (!arg)
             return NULL;
-        struct statx stx;
-        if (statx(AT_FDCWD, arg, 0, STATX_BASIC_STATS, &stx) != 0) {
+        struct fnd_stat stx;
+        if (fnd_stat_path(arg, 0, &stx) != 0) {
             fp_error(fp, "cannot stat -samefile reference %s: %s", arg,
                      strerror(errno));
             return NULL;
         }
-        uint64_t dev = (uint64_t)makedev(stx.stx_dev_major, stx.stx_dev_minor);
+        uint64_t dev = fnd_stat_dev(&stx);
         return expr_pred(pred_samefile(dev, (uint64_t)stx.stx_ino));
     }
     if (strcmp(tok, "-xdev") == 0 || strcmp(tok, "-mount") == 0) {
@@ -1029,7 +1013,7 @@ static struct expr *fp_parse_primary(struct find_parser *fp) {
                 if (!val)
                     return NULL;
             }
-            free(fp->opt->format);
+            fnd_free(fp->opt->format);
             fp->opt->format = xstrdup(val);
             return expr_pred(pred_true());
         }
@@ -1169,7 +1153,7 @@ static struct expr *fp_parse_and(struct find_parser *fp) {
     if (fp->failed) {
         for (size_t i = 0; i < n; i++)
             expr_free(kids[i]);
-        free(kids);
+        fnd_free(kids);
         return NULL;
     }
     return expr_and(kids, n);
@@ -1191,7 +1175,7 @@ static struct expr *fp_parse_or(struct find_parser *fp) {
         if (!rhs) {
             for (size_t i = 0; i < n; i++)
                 expr_free(kids[i]);
-            free(kids);
+            fnd_free(kids);
             return NULL;
         }
         if (n == cap) {
@@ -1522,7 +1506,7 @@ static int parse_fd_mode(int argc, char **argv, struct options *opt, char **errm
             struct pred *p = pred_regex(opt->full_path, st.pattern, ci, &err);
             if (!p) {
                 *errmsg = err;
-                free(kids);
+                fnd_free(kids);
                 rc = -1;
                 goto done;
             }
@@ -1617,9 +1601,9 @@ static int parse_fd_mode(int argc, char **argv, struct options *opt, char **errm
 done_kids:
     for (size_t k = 0; k < nkids; k++)
         expr_free(kids[k]);
-    free(kids);
+    fnd_free(kids);
 done:
-    free(st.pattern);
+    fnd_free(st.pattern);
     sv_free(&st.exts);
     sv_free(&st.pred_specs);
     sv_free(&st.size_specs);
@@ -1800,7 +1784,7 @@ static bool fd_handle_long_opt(struct fd_parse_state *st, struct options *opt,
         opt->batch_size = (uint32_t)v;
     } else if (strcmp(key, "format") == 0) {
         NEED_VAL();
-        free(opt->format);
+        fnd_free(opt->format);
         opt->format = xstrdup(val);
     } else if (strcmp(key, "list-details") == 0) {
         opt->list_details = true;
@@ -1827,7 +1811,7 @@ static bool fd_handle_long_opt(struct fd_parse_state *st, struct options *opt,
 out:
     (void)optname;
     (void)errmsg;
-    free(key);
+    fnd_free(key);
 #undef NEED_VAL
     return ok;
 }
@@ -1856,7 +1840,7 @@ static int extract_mode(int argc, char **argv, bool *find_mode,
         if (strcmp(a, "--mode") == 0 || strncmp(a, "--mode=", 7) == 0) {
             if (seen) {
                 *errmsg = fmt_err("option --mode specified more than once");
-                free(av);
+                fnd_free(av);
                 return -1;
             }
             const char *val;
@@ -1865,7 +1849,7 @@ static int extract_mode(int argc, char **argv, bool *find_mode,
             } else {
                 if (i + 1 >= argc) {
                     *errmsg = fmt_err("option --mode requires an argument");
-                    free(av);
+                    fnd_free(av);
                     return -1;
                 }
                 val = argv[++i];
@@ -1877,7 +1861,7 @@ static int extract_mode(int argc, char **argv, bool *find_mode,
             } else {
                 *errmsg = fmt_err("invalid --mode value: %s (expected fd or find)",
                                   val);
-                free(av);
+                fnd_free(av);
                 return -1;
             }
             seen = true;
@@ -2094,7 +2078,7 @@ static int parse_find_mode(int argc, char **argv, struct options *opt,
                     }
                     val = argv[++i];
                 }
-                free(opt->format);
+                fnd_free(opt->format);
                 opt->format = xstrdup(val);
                 i++;
                 continue;
@@ -2255,12 +2239,12 @@ int parse_cli(int argc, char **argv, struct options *opt, char **errmsg) {
         struct str_vec roots_out = {0};
         int rc = parse_fd_mode(pargc, pargv, opt, errmsg, &roots_out);
         sv_free(&roots_out);
-        free(pargv);
+        fnd_free(pargv);
         return rc == 0 ? 0 : 1;
     }
 
     int rc = parse_find_mode(pargc, pargv, opt, errmsg);
-    free(pargv);
+    fnd_free(pargv);
     return rc;
 }
 
@@ -2268,13 +2252,13 @@ void free_options(struct options *opt) {
     if (!opt)
         return;
     for (size_t i = 0; i < opt->nroots; i++)
-        free(opt->roots[i]);
-    free(opt->roots);
+        fnd_free(opt->roots[i]);
+    fnd_free(opt->roots);
     for (size_t i = 0; i < opt->n_ignore_files; i++)
-        free(opt->ignore_files[i]);
-    free(opt->ignore_files);
+        fnd_free(opt->ignore_files[i]);
+    fnd_free(opt->ignore_files);
     expr_free(opt->expr);
-    free(opt->format);
+    fnd_free(opt->format);
     exec_spec_free(opt->fd_exec);
     exclude_list_free(opt->excludes);
     memset(opt, 0, sizeof(*opt));

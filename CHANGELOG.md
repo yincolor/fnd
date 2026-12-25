@@ -1,5 +1,35 @@
 # CHANGELOG
 
+## v1.0.0（Windows/MSVC 支持、依赖工程化与测试/CI 增强）
+
+- **Windows/MSVC 平台移植**：新增 `src/plat/` 平台抽象层，提供 `fnd_handle`、可移植
+  `struct fnd_stat`（替代直接依赖 Linux `statx`）、目录批读取、stat/fstat/readlink/unlink/
+  rmdir、UTF-8/UTF-16 路径转换、长路径与重解析点（符号链接）解析、线程/条件变量/once、
+  信号、进程启动/等待/停止、用户组查询等封装；新增 `wmain` UTF-8 参数转换与 Windows
+  控制台/二进制模式初始化。核心遍历、表达式、忽略规则、输出、CLI 与 io_uring 批处理抽象
+  全部切换到平台层，无 io_uring 时使用同步回退。
+- **依赖与构建工程化**：新增 `cmake/Deps.cmake`，根 `CMakeLists.txt` 仅保留目标与安装逻辑。
+  `PCRE2` 默认通过 `FetchContent` 源码静态构建（`-DFND_USE_SYSTEM_PCRE2=ON` 切换系统库）；
+  Linux 保留 `jemalloc` 与可选 `liburing`；Windows 通过 `FetchContent` 构建静态 `mimalloc`，
+  通过 `fnd_malloc`/`fnd_calloc`/`fnd_realloc`/`fnd_free` 显式调用以兼容静态 CRT；MSVC 强制
+  检查 C11 `<stdatomic.h>` 支持（`/std:c11`，必要时 `/experimental:c11atomics`），默认静态
+  CRT、`/utf-8`、`_WIN32_WINNT=0x0A00`；不支持的 MSVC 配置在 CMake 配置阶段直接报错。
+  修复/移除 MSVC 不兼容写法（`__uint128_t`、`typeof`、`strptime`、`localtime_r`、
+  `strtok_r`、`strcasecmp`、`ssize_t`、`memmem`、GNU SIMD 内建等）。
+- **测试增强**：新增 `tests/test_platform.c`（路径/时间/平台 fs/线程/进程/信号/用户组及
+  Windows UTF-8/16 与 errno 映射测试）与 `tests/test_win_smoke.py`（Windows 端到端冒烟，
+  覆盖空格/中文路径、fd/find 模式、ignore、`-empty`/`-size`、`-files0-from`、`-delete`、
+  `-exec`、权限不足时跳过符号链接）；`tests/CMakeLists.txt` 在 Windows 构建运行
+  `platform`/`win_smoke`，POSIX 保留 `unit`/`fuzz`/`integration`；集成测试颜色对拍使用固定
+  `LS_COLORS` 调色板，消除 `fd` 版本默认颜色差异。
+- **CI/发布**：新增 `.github/workflows/ci.yml`（Linux GCC/Clang × Debug/Release × io_uring
+  开/关 × 系统/FetchContent PCRE2、ASan/UBSan、TSan，以及 Windows MSVC 构建与 ctest）；
+  `release.yml` 增加 Windows MSVC `Release x64` 构建任务，运行测试、打包
+  `fnd-<version>-windows-x64.zip` 并在干净目录解压冒烟，随后与 Linux DEB/RPM 一起附加到
+  GitHub Release。
+- **文档与版本**：更新 `README.md`、`docs/fnd.1`、`docs/MIGRATION.md`、`TODO.md`；版本号升至
+  **1.0.0**（CMake、`FND_VERSION`、man page、README 与 Release 工作流示例）。
+
 ## v0.5.0（fd 模式错误与退出码语义对齐）
 
 - fd 模式遍历错误改为遵循 fd 约定：不可访问的既有根目录与子目录静默跳过，不输出 stderr、

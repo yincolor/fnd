@@ -412,18 +412,33 @@ def test_color_alignment():
         sock = _socket.socket(_socket.AF_UNIX)
         sock.bind(os.path.join(cdir, "sock"))
 
+        # Use a fixed palette for parity checks; the built-in default palette
+        # differs across fd releases, so comparing defaults is version-dependent.
+        palette = {
+            "LS_COLORS": (
+                "di=01;34:ln=01;36:ex=01;32:fi=00:pi=40;33:so=01;35:"
+                "bd=40;33:cd=40;33:su=37;41:sg=30;43:tw=30;42:ow=34;42:"
+                "st=37;44"
+            )
+        }
         compare("color:default", [FD, "-c", "always", "."],
-                [FND, "--mode=fd", "-c", "always", "."], cdir)
+                [FND, "--mode=fd", "-c", "always", "."], cdir,
+                env_a=palette, env_b=palette)
         compare("color:explicit_dot", [FD, "-c", "always", ".", "./"],
-                [FND, "--mode=fd", "-c", "always", ".", "./"], cdir)
+                [FND, "--mode=fd", "-c", "always", ".", "./"], cdir,
+                env_a=palette, env_b=palette)
         compare("color:root_dir", [FD, "-c", "always", ".", "d"],
-                [FND, "--mode=fd", "-c", "always", ".", "d"], cdir)
+                [FND, "--mode=fd", "-c", "always", ".", "d"], cdir,
+                env_a=palette, env_b=palette)
         compare("color:print0", [FD, "-0", "-c", "always", "."],
-                [FND, "--mode=fd", "-0", "-c", "always", "."], cdir, nul=True)
+                [FND, "--mode=fd", "-0", "-c", "always", "."], cdir, nul=True,
+                env_a=palette, env_b=palette)
         compare("color:symlinks", [FD, "-c", "always", "-t", "l", "."],
-                [FND, "--mode=fd", "-c", "always", "-t", "l", "."], cdir)
+                [FND, "--mode=fd", "-c", "always", "-t", "l", "."], cdir,
+                env_a=palette, env_b=palette)
         compare("color:files", [FD, "-c", "always", "-t", "f", "."],
-                [FND, "--mode=fd", "-c", "always", "-t", "f", "."], cdir)
+                [FND, "--mode=fd", "-c", "always", "-t", "f", "."], cdir,
+                env_a=palette, env_b=palette)
         for lc in ("di=31:ex=35", "di=01;34:ln=31", "su=31:tw=35"):
             compare(f"color:LS_COLORS:{lc}",
                     [FD, "-c", "always", "-t", "d", "."],

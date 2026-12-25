@@ -89,7 +89,9 @@ GNU find 的 SIGPIPE 行为（退出状态 141）。
   不影响 fnd 自身退出码。
 - `--stats` 提供扫描/匹配/statx/输出阶段耗时、io_uring 回退计数、线程利用率与错误分类。
 - 冷/热缓存、线程扩展性与基线回归检查见 `bench/README.md`。
-- 平台限制：依赖 Linux `getdents64`、`statx` 与 liburing；无 io_uring 权限/旧内核/容器中
-  自动降级同步 statx（`FND_NO_URING=1` 可强制），非 Linux 平台当前不构建。
+- 平台支持：Linux 使用 `getdents64`/`statx` 与可选 liburing，无 io_uring 权限/旧内核/容器中
+  自动降级同步 statx（`FND_NO_URING=1` 可强制）；Windows 通过 MSVC 构建，使用 Win32 原生
+  文件/目录/线程/信号/进程/用户组封装，支持 UTF-8/UTF-16 路径、长路径与重解析点（符号链接），
+  不依赖 pthreads/liburing，io_uring 相关环境变量仅在 Linux 生效。
 - P3 性能测试结果与已知瓶颈（tmpfs 单目录 getdents 串行下限、无 sudo/NVMe/strace 环境的
   验证边界）见 `README.md` 与 `bench/README.md`。

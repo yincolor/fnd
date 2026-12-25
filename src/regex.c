@@ -77,7 +77,7 @@ static char *regex_extract_literal(const char *pattern, bool ci, size_t *len_out
         lit[len++] = (char)c;
     }
     if (len == 0) {
-        free(lit);
+        fnd_free(lit);
         return NULL;
     }
     lit[len] = '\0';
@@ -116,7 +116,7 @@ bool regex_init(struct regex_pat *r, const char *pattern, bool ci, char **errmsg
 void regex_free(struct regex_pat *r) {
     if (r->code)
         pcre2_code_free((pcre2_code *)r->code);
-    free(r->pref_lit);
+    fnd_free(r->pref_lit);
     memset(r, 0, sizeof(*r));
 }
 

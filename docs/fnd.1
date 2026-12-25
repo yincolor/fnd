@@ -1,4 +1,4 @@
-.TH FND 1 "2026-12-19" "fnd 0.5.0" "User Commands"
+.TH FND 1 "2026-12-25" "fnd 1.0.0" "User Commands"
 .SH NAME
 fnd \- multithreaded fd/find-compatible directory traversal engine
 .SH SYNOPSIS
@@ -20,8 +20,8 @@ are usage errors.
 Select invocation mode.  Default is find mode.  Only fd and find are accepted.
   It batches \fBgetdents64\fR(2) reads,
 uses Chase-Lev-style work stealing, prunes ignored directories early, and uses
-io_uring batched \fBstatx\fR(2) when metadata is required (with transparent
-synchronous fallback).
+io_uring batched \fBstatx\fR(2) on Linux when metadata is required (with
+transparent synchronous fallback).
 .SH FD-STYLE OPTIONS (with --mode=fd)
 .TP
 .BR -H ", " --hidden
@@ -208,6 +208,14 @@ parent ignore files, global git ignore (core.excludesFile or
 $XDG_CONFIG_HOME/git/ignore), and --ignore-file entries.  Ignore files are
 opened lazily based on directory entries to avoid syscalls in directories without
 them.
+.SH PLATFORM NOTES
+On Linux, fnd uses \fBgetdents64\fR(2)/\fBstatx\fR(2) and optional liburing
+batching; if io_uring is unavailable or disabled the synchronous statx path is
+used automatically.
+On Windows, fnd is built with MSVC (C11 atomics required) and uses native
+Win32 file, directory, thread, signal, process, and user/group wrappers with
+UTF-8/UTF-16 path conversion, long path support, and reparse point handling;
+pthreads and liburing are not required.
 .SH ENVIRONMENT
 .TP
 .B FND_NO_URING=1

@@ -3,6 +3,7 @@
 
 #include "fnd.h"
 #include "glob.h"
+#include "plat/fs.h"
 #include <stdbool.h>
 
 struct ignore_config {
@@ -44,12 +45,12 @@ struct ignore_set *ignore_set_prepare_root(const char *root_abs,
 #define IGN_PRESENT_ALL       15u
 
 struct ignore_set *ignore_set_enter_mask(struct ignore_set *parent,
-                                         const char *dir_abs, int dirfd,
+                                         const char *dir_abs, fnd_handle dirfd,
                                          bool *in_git_repo,
                                          const struct ignore_config *cfg,
                                          unsigned present_mask);
 struct ignore_set *ignore_set_enter(struct ignore_set *parent,
-                                    const char *dir_abs, int dirfd,
+                                    const char *dir_abs, fnd_handle dirfd,
                                     bool *in_git_repo,
                                     const struct ignore_config *cfg);
 

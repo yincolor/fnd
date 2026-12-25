@@ -6,28 +6,22 @@
 #include "uring.h"
 #include "fastscan.h"
 #include "util.h"
+#include "plat/thread.h"
+#include "plat/signal.h"
+#include "plat/process.h"
+#include "plat/user.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <dirent.h>
-#include <pthread.h>
 #include <time.h>
-#include <sys/stat.h>
-#include <sys/syscall.h>
-#include <sys/sysmacros.h>
-#include <signal.h>
 #include <stdarg.h>
-#include <spawn.h>
-#include <sys/wait.h>
 #include <limits.h>
+#ifdef FND_ENABLE_IO_URING
 #include <sys/vfs.h>
 #include <linux/magic.h>
-#include <pwd.h>
-#include <grp.h>
+#endif
 
 #define DENT_BUF_SIZE (512 * 1024)
 #define DENT_INIT_SIZE (8 * 1024)
@@ -38,24 +32,8 @@
 #define LOCAL_DQ_CAP 8192
 #define FND_PATH_FD_THRESHOLD 3500
 
-struct linux_dirent64 {
-    uint64_t d_ino;
-    int64_t d_off;
-    unsigned short d_reclen;
-    unsigned char d_type;
-    char d_name[];
-};
-
-struct dent_ref {
-    const char *name;
-    uint64_t name_len;
-    int64_t d_off;
-    uint64_t ino;
-    unsigned char d_type;
-};
-
 struct global_queue {
-    pthread_mutex_t lock;
+    fnd_mutex_t lock;
     struct work_item **items;
     size_t head, tail, cap;
 };
@@ -80,7 +58,9 @@ struct worker {
     unsigned rr;
     char *dent_buf;
     size_t dent_cap;
-    struct dent_ref *dents;
+    char *name_buf;
+    size_t name_cap;
+    struct fnd_dirent *dents;
     size_t dents_cap;
     char *fs_buf;
     size_t fs_cap;
@@ -88,11 +68,11 @@ struct worker {
     size_t disp_cap;
     const char **stat_names;
     size_t stat_cap;
-    struct statx *batch_stx;
+    struct fnd_stat *batch_stx;
     int *batch_err;
     size_t batch_cap;
     const char **target_names;
-    struct statx *target_stx;
+    struct fnd_stat *target_stx;
     int *target_err;
     size_t target_cap;
     int *target_idx;
@@ -115,7 +95,7 @@ struct deferred_eval {
     int root_idx;
     unsigned kind;
     unsigned char d_type;
-    struct statx stx;
+    struct fnd_stat stx;
     bool st_valid;
     bool st_failed;
 };
@@ -124,7 +104,7 @@ struct traverse_ctx {
     const struct options *opt;
     int nthreads;
     struct worker *workers;
-    pthread_t *threads;
+    fnd_thread_t *threads;
     struct global_queue gq;
     _Atomic size_t outstanding;
     _Atomic bool stop;
@@ -132,14 +112,14 @@ struct traverse_ctx {
     _Atomic int64_t results;
     uint64_t now_sec;
     struct output_state out;
-    pthread_mutex_t err_lock;
-    pthread_mutex_t file_out_lock;
+    fnd_mutex_t err_lock;
+    fnd_mutex_t file_out_lock;
     struct uring_global ug;
     char **root_disp_paths;
     size_t nroot_paths;
-    pthread_mutex_t delete_lock;
-    pthread_mutex_t wake_lock;
-    pthread_cond_t wake_cond;
+    fnd_mutex_t delete_lock;
+    fnd_mutex_t wake_lock;
+    fnd_cond_t wake_cond;
     _Atomic uint64_t wake_gen;
     _Atomic int sleepers;
     bool workers_ready;
@@ -170,46 +150,46 @@ static inline bool stop_requested(const struct traverse_ctx *ctx) {
 
 static struct work_item *work_item_new(void) {
     struct work_item *it = xcalloc(1, sizeof(*it));
-    it->dirfd = -1;
+    it->dirfd = FND_INVALID_HANDLE;
     return it;
 }
 
 static void work_item_destroy(struct work_item *it) {
     if (!it)
         return;
-    free(it->fs_path);
-    free(it->disp_path);
-    free(it->batch_dents);
-    free(it->batch_names);
+    fnd_free(it->fs_path);
+    fnd_free(it->disp_path);
+    fnd_free(it->batch_dents);
+    fnd_free(it->batch_names);
     ignore_set_unref(it->ignore);
     id_node_unref(it->chain);
-    if (it->dirfd >= 0)
-        close(it->dirfd);
-    free(it);
+    if (fnd_handle_valid(it->dirfd))
+        fnd_handle_close(it->dirfd);
+    fnd_free(it);
 }
 
 static void gq_init(struct global_queue *q) {
     memset(q, 0, sizeof(*q));
-    pthread_mutex_init(&q->lock, NULL);
+    fnd_mutex_init(&q->lock);
     q->cap = 64;
     q->items = xmalloc(q->cap * sizeof(*q->items));
 }
 
 static void gq_destroy(struct global_queue *q) {
-    pthread_mutex_destroy(&q->lock);
-    free(q->items);
+    fnd_mutex_destroy(&q->lock);
+    fnd_free(q->items);
     memset(q, 0, sizeof(*q));
 }
 
 static void gq_push(struct global_queue *q, struct work_item *it) {
-    pthread_mutex_lock(&q->lock);
+    fnd_mutex_lock(&q->lock);
     size_t count = q->tail - q->head;
     if (count == q->cap) {
         size_t newcap = q->cap * 2;
         struct work_item **arr = xmalloc(newcap * sizeof(*arr));
         for (size_t i = 0; i < count; i++)
             arr[i] = q->items[(q->head + i) % q->cap];
-        free(q->items);
+        fnd_free(q->items);
         q->items = arr;
         q->cap = newcap;
         q->head = 0;
@@ -217,20 +197,20 @@ static void gq_push(struct global_queue *q, struct work_item *it) {
     }
     q->items[q->tail % q->cap] = it;
     q->tail++;
-    pthread_mutex_unlock(&q->lock);
+    fnd_mutex_unlock(&q->lock);
 }
 
 static bool gq_pop(struct global_queue *q, struct work_item **out) {
-    pthread_mutex_lock(&q->lock);
+    fnd_mutex_lock(&q->lock);
     if (q->head == q->tail) {
-        pthread_mutex_unlock(&q->lock);
+        fnd_mutex_unlock(&q->lock);
         return false;
     }
     *out = q->items[q->head % q->cap];
     q->head++;
     if (q->head == q->tail)
         q->head = q->tail = 0;
-    pthread_mutex_unlock(&q->lock);
+    fnd_mutex_unlock(&q->lock);
     return true;
 }
 
@@ -246,7 +226,7 @@ static void id_node_unref(struct id_node *n) {
         if (old > 1)
             break;
         struct id_node *p = n->parent;
-        free(n);
+        fnd_free(n);
         n = p;
     }
 }
@@ -273,12 +253,12 @@ static void ctx_spawn_helpers(struct traverse_ctx *ctx);
 static void ctx_wake_waiters(struct traverse_ctx *ctx, bool all) {
     if (atomic_load_explicit(&ctx->sleepers, memory_order_seq_cst) <= 0)
         return;
-    pthread_mutex_lock(&ctx->wake_lock);
+    fnd_mutex_lock(&ctx->wake_lock);
     if (all)
-        pthread_cond_broadcast(&ctx->wake_cond);
+        fnd_cond_broadcast(&ctx->wake_cond);
     else
-        pthread_cond_signal(&ctx->wake_cond);
-    pthread_mutex_unlock(&ctx->wake_lock);
+        fnd_cond_signal(&ctx->wake_cond);
+    fnd_mutex_unlock(&ctx->wake_lock);
 }
 
 /* Takes ownership of the heap-allocated work item. */
@@ -293,12 +273,12 @@ static bool ctx_submit(struct traverse_ctx *ctx, struct worker *w,
         gq_push(&ctx->gq, it);
     if (ctx->workers_ready && !ctx->helpers_started && ctx->nthreads > 1) {
         bool start = false;
-        pthread_mutex_lock(&ctx->wake_lock);
+        fnd_mutex_lock(&ctx->wake_lock);
         if (!ctx->helpers_started) {
             ctx->helpers_started = true;
             start = true;
         }
-        pthread_mutex_unlock(&ctx->wake_lock);
+        fnd_mutex_unlock(&ctx->wake_lock);
         if (start)
             ctx_spawn_helpers(ctx);
     }
@@ -366,9 +346,9 @@ static void report_error(struct traverse_ctx *ctx, struct worker *w,
     }
     if (ctx->opt->quiet)
         return;
-    pthread_mutex_lock(&ctx->err_lock);
+    fnd_mutex_lock(&ctx->err_lock);
     fprintf(stderr, "fnd: %s: %s\n", path, strerror(err));
-    pthread_mutex_unlock(&ctx->err_lock);
+    fnd_mutex_unlock(&ctx->err_lock);
 }
 
 /* fd mode silently skips directories it cannot access (fd convention);
@@ -392,14 +372,11 @@ static char *join_buf_len(char **buf, size_t *cap, const char *dir, size_t dl,
     if (dl == 0) {
         memcpy(out, name, nl);
         pos = nl;
-    } else if (dl == 1 && dir[0] == '/') {
-        out[pos++] = '/';
-        memcpy(out + pos, name, nl);
-        pos += nl;
     } else {
         memcpy(out, dir, dl);
         pos = dl;
-        out[pos++] = '/';
+        if (dir[dl - 1] != '/')
+            out[pos++] = '/';
         memcpy(out + pos, name, nl);
         pos += nl;
     }
@@ -424,9 +401,9 @@ static bool measure_timings(const struct traverse_ctx *ctx) {
 static void defer_dir_eval(struct traverse_ctx *ctx,
                            const char *fs_path, const char *disp_path,
                            uint32_t depth, int root_idx, unsigned kind,
-                           unsigned char d_type, const struct statx *stx,
+                           unsigned char d_type, const struct fnd_stat *stx,
                            bool st_valid, bool st_failed) {
-    pthread_mutex_lock(&ctx->delete_lock);
+    fnd_mutex_lock(&ctx->delete_lock);
     if (ctx->ndefers == ctx->defer_cap) {
         ctx->defer_cap = ctx->defer_cap ? ctx->defer_cap * 2 : 64;
         ctx->defers = xrealloc(ctx->defers,
@@ -444,7 +421,7 @@ static void defer_dir_eval(struct traverse_ctx *ctx,
     d->st_failed = st_failed;
     if (stx)
         d->stx = *stx;
-    pthread_mutex_unlock(&ctx->delete_lock);
+    fnd_mutex_unlock(&ctx->delete_lock);
 }
 
 static char *fd_format_expand(const char *fmt, const char *path, size_t len,
@@ -508,14 +485,14 @@ static void append_out_bytes(struct worker *w, const char *data, size_t len) {
 
 static void record_list_details(struct worker *w, const char *path, size_t len,
                                 unsigned kind) {
-    struct statx stx;
+    struct fnd_stat stx;
     int flags = w->ctx->opt->follow ? 0
-                                    : (AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT);
+                                    : (FND_STAT_NOFOLLOW | FND_STAT_NO_AUTOMOUNT);
     char *p = xstrndup(path, len);
-    bool ok = statx(AT_FDCWD, p, flags, STATX_BASIC_STATS, &stx) == 0;
+    bool ok = fnd_stat_path(p, flags, &stx) == 0;
     char ms[11];
     const char *rwx = "rwxrwxrwx";
-    uint32_t mode = ok ? stx.stx_mode : (kind == KIND_DIR ? S_IFDIR : S_IFREG);
+    uint32_t mode = ok ? stx.stx_mode : (kind == KIND_DIR ? FND_S_IFDIR : FND_S_IFREG);
     ms[0] = kind == KIND_DIR ? 'd' : kind == KIND_SYMLINK ? 'l' :
             kind == KIND_PIPE ? 'p' : kind == KIND_SOCKET ? 's' :
             kind == KIND_BLOCK ? 'b' : kind == KIND_CHAR ? 'c' : '-';
@@ -527,32 +504,24 @@ static void record_list_details(struct worker *w, const char *path, size_t len,
     if (mode & 01000) ms[9] = (mode & 0001) ? 't' : 'T';
     char uname[64] = "?", gname[64] = "?";
     if (ok) {
-        struct passwd pwbuf, *pwres = NULL;
-        struct group grbuf, *grres = NULL;
-        char pbuf[4096], gbuf[4096];
-        if (getpwuid_r(stx.stx_uid, &pwbuf, pbuf, sizeof(pbuf), &pwres) == 0 &&
-            pwres)
-            snprintf(uname, sizeof(uname), "%s", pwres->pw_name);
-        else
+        if (!fnd_uid_name(stx.stx_uid, uname, sizeof(uname)))
             snprintf(uname, sizeof(uname), "%u", stx.stx_uid);
-        if (getgrgid_r(stx.stx_gid, &grbuf, gbuf, sizeof(gbuf), &grres) == 0 &&
-            grres)
-            snprintf(gname, sizeof(gname), "%s", grres->gr_name);
-        else
+        if (!fnd_gid_name(stx.stx_gid, gname, sizeof(gname)))
             snprintf(gname, sizeof(gname), "%u", stx.stx_gid);
     }
     char date[64] = "?";
     if (ok) {
         time_t t = (time_t)stx.stx_mtime.tv_sec;
         struct tm tm;
-        localtime_r(&t, &tm);
+        fnd_localtime_r(t, &tm);
         strftime(date, sizeof(date), "%b %e %H:%M", &tm);
     }
     char line[4096];
     int n;
     if (kind == KIND_SYMLINK) {
         char target[1024];
-        ssize_t tl = readlink(p, target, sizeof(target) - 1);
+        long tl = fnd_readlink_at(FND_AT_FDCWD, p, target,
+                                  sizeof(target) - 1);
         if (tl >= 0) { target[tl] = '\0'; }
         else target[0] = '\0';
         n = snprintf(line, sizeof(line),
@@ -572,14 +541,18 @@ static void record_list_details(struct worker *w, const char *path, size_t len,
             n = (int)(sizeof(line) - 1);
         append_out_bytes(w, line, (size_t)n);
     }
-    free(p);
+    fnd_free(p);
 }
 
 static void record_hlink(struct worker *w, const char *path, size_t len) {
     struct traverse_ctx *ctx = w->ctx;
     char absbuf[4096];
     const char *abs = path;
-    if (len == 0 || path[0] != '/') {
+    bool is_abs = len > 0 &&
+                  (path[0] == '/' ||
+                   (len >= 3 && path[1] == ':' &&
+                    (path[2] == '/' || path[2] == '\\')));
+    if (len == 0 || !is_abs) {
         const char *cwd = ctx->cwd_str ? ctx->cwd_str : "";
         size_t cl = strlen(cwd);
         size_t add = cl && cwd[cl - 1] == '/' ? 0 : 1;
@@ -608,7 +581,7 @@ static void record_hlink(struct worker *w, const char *path, size_t len) {
                               ctx->hostname, abs);
             if (n2 > 0)
                 append_out_bytes(w, big, (size_t)n2);
-            free(big);
+            fnd_free(big);
         }
     }
     append_out_bytes(w, path, len);
@@ -650,7 +623,7 @@ static void record_result(struct worker *w, const char *path, size_t len,
         if (opt->fd_exec) {
             char *p = xstrndup(path, len);
             fd_exec_handle_path(w, p);
-            free(p);
+            fnd_free(p);
             w->stats.outputs++;
         } else if (opt->format) {
             size_t out_len = 0;
@@ -658,7 +631,7 @@ static void record_result(struct worker *w, const char *path, size_t len,
             append_out_bytes(w, s, out_len);
             char term = opt->print0 ? '\0' : '\n';
             append_out_bytes(w, &term, 1);
-            free(s);
+            fnd_free(s);
             w->stats.outputs++;
         } else if (opt->list_details) {
             record_list_details(w, path, len, kind);
@@ -679,18 +652,20 @@ static void record_result(struct worker *w, const char *path, size_t len,
     }
 }
 
-static bool entry_stat_sync(struct worker *w, int dirfd, const char *name,
-                            int flags, struct statx *out) {
+static bool entry_stat_sync(struct worker *w, fnd_handle dirfd,
+                            const char *name, int flags,
+                            struct fnd_stat *out) {
     w->stats.statx_sync++;
-    return statx(dirfd, name, flags, STATX_BASIC_STATS, out) == 0;
+    return fnd_stat_at(dirfd, name, flags, out) == 0;
 }
 
 static void batch_statx_names(struct traverse_ctx *ctx, struct worker *w,
-                              int dirfd, const char **names, size_t n,
-                              int flags, struct statx *out, int *errs) {
+                              fnd_handle dirfd, const char **names, size_t n,
+                              int flags, struct fnd_stat *out, int *errs) {
     if (n == 0)
         return;
     int rc = -1;
+#ifdef FND_ENABLE_IO_URING
     bool force_uring = false;
     const char *force_env = getenv("FND_URING_FORCE");
     if (force_env && strcmp(force_env, "1") == 0 && !flags)
@@ -701,7 +676,7 @@ static void batch_statx_names(struct traverse_ctx *ctx, struct worker *w,
         bool tmpfs = false;
         if (!force_uring) {
             struct statfs sfs;
-            if (fstatfs(dirfd, &sfs) == 0 &&
+            if (fstatfs((int)dirfd, &sfs) == 0 &&
                 (sfs.f_type == TMPFS_MAGIC || sfs.f_type == RAMFS_MAGIC))
                 tmpfs = true;
         }
@@ -709,9 +684,12 @@ static void batch_statx_names(struct traverse_ctx *ctx, struct worker *w,
             rc = uring_batch_statx(&w->uw, &ctx->ug, dirfd, names, n, flags,
                                    out, errs, &w->stats);
     }
+#else
+    (void)ctx;
+#endif
     if (rc != 0) {
         for (size_t i = 0; i < n; i++) {
-            if (statx(dirfd, names[i], flags, STATX_BASIC_STATS, &out[i]) == 0)
+            if (fnd_stat_at(dirfd, names[i], flags, &out[i]) == 0)
                 errs[i] = 0;
             else
                 errs[i] = errno;
@@ -721,7 +699,12 @@ static void batch_statx_names(struct traverse_ctx *ctx, struct worker *w,
 }
 
 
-extern char **environ;
+static bool process_stop_requested_cb(void *arg) {
+    struct traverse_ctx *ctx = arg;
+    if (ctx)
+        return stop_requested(ctx);
+    return atomic_load_explicit(&g_signal_stop, memory_order_relaxed) != 0;
+}
 
 static void action_emit_raw(struct eval_ctx *e, const char *data, size_t len) {
     struct action_env *ae = e->action_ctx;
@@ -746,15 +729,16 @@ static void action_emit_file(struct eval_ctx *e, const char *path,
     /* Serialize each whole write record across workers so concurrent
        -fprint/-fprintf actions to the same path cannot interleave, even if a
        system call performs a partial write. */
-    pthread_mutex_lock(&ctx->file_out_lock);
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
-    if (fd < 0) {
+    fnd_mutex_lock(&ctx->file_out_lock);
+    fnd_handle fd = fnd_file_open(
+        path, FND_OPEN_WRONLY | FND_OPEN_CREAT | FND_OPEN_APPEND, 0666);
+    if (!fnd_handle_valid(fd)) {
         saved_err = errno;
     } else {
         const char *p = data;
         size_t left = len;
         while (left > 0) {
-            ssize_t wr = write(fd, p, left);
+            long wr = fnd_file_write(fd, p, left);
             if (wr < 0) {
                 if (errno == EINTR)
                     continue;
@@ -764,9 +748,9 @@ static void action_emit_file(struct eval_ctx *e, const char *path,
             p += wr;
             left -= (size_t)wr;
         }
-        close(fd);
+        fnd_handle_close(fd);
     }
-    pthread_mutex_unlock(&ctx->file_out_lock);
+    fnd_mutex_unlock(&ctx->file_out_lock);
     if (saved_err)
         report_error(ctx, w, path, saved_err);
 }
@@ -782,7 +766,7 @@ static void action_quit(struct eval_ctx *e) {
 
 static void schedule_dir_delete(struct traverse_ctx *ctx, const char *path,
                                 uint32_t depth) {
-    pthread_mutex_lock(&ctx->delete_lock);
+    fnd_mutex_lock(&ctx->delete_lock);
     if (ctx->ndeletes == ctx->delete_cap) {
         ctx->delete_cap = ctx->delete_cap ? ctx->delete_cap * 2 : 16;
         ctx->deletes = xrealloc(ctx->deletes,
@@ -791,7 +775,7 @@ static void schedule_dir_delete(struct traverse_ctx *ctx, const char *path,
     ctx->deletes[ctx->ndeletes].path = xstrdup(path);
     ctx->deletes[ctx->ndeletes].depth = depth;
     ctx->ndeletes++;
-    pthread_mutex_unlock(&ctx->delete_lock);
+    fnd_mutex_unlock(&ctx->delete_lock);
 }
 
 static int action_delete(struct eval_ctx *e) {
@@ -802,21 +786,23 @@ static int action_delete(struct eval_ctx *e) {
     struct traverse_ctx *ctx = w->ctx;
     if (e->kind == KIND_DIR) {
         if (e->depth == 0 &&
-            (strcmp(e->path, ".") == 0 || strcmp(e->path, "/") == 0))
+            (strcmp(e->path, ".") == 0 || path_is_root(e->path)))
             return 0;
         schedule_dir_delete(ctx, e->fs_path, e->depth);
         return 0;
     }
     int rc;
-    if (!e->use_path_stat && e->dirfd >= 0 && e->stat_name)
-        rc = unlinkat(e->dirfd, e->stat_name, 0);
+    if (!e->use_path_stat &&
+        (fnd_handle_valid(e->dirfd) || e->dirfd == FND_AT_FDCWD) &&
+        e->stat_name)
+        rc = fnd_unlink_at(e->dirfd, e->stat_name);
     else
-        rc = unlink(e->fs_path);
+        rc = fnd_unlink_at(FND_AT_FDCWD, e->fs_path);
     if (rc < 0) {
         int err = errno;
         if (err == EISDIR || err == EPERM) {
             if (e->depth == 0 &&
-                (strcmp(e->path, ".") == 0 || strcmp(e->path, "/") == 0))
+                (strcmp(e->path, ".") == 0 || path_is_root(e->path)))
                 return 0;
             schedule_dir_delete(ctx, e->fs_path, e->depth);
             return 0;
@@ -901,8 +887,8 @@ static void free_exec_argv(char **argv) {
     if (!argv)
         return;
     for (size_t i = 0; argv[i]; i++)
-        free(argv[i]);
-    free(argv);
+        fnd_free(argv[i]);
+    fnd_free(argv);
 }
 
 static int spawn_command(char **argv, const char *chdir_path,
@@ -911,40 +897,21 @@ static int spawn_command(char **argv, const char *chdir_path,
         return 127;
     if (ae && ae->w)
         out_buf_flush(&ae->w->outbuf, &ae->w->ctx->out);
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    if (chdir_path && *chdir_path)
-        posix_spawn_file_actions_addchdir_np(&fa, chdir_path);
-    pid_t pid;
-    int rc = posix_spawnp(&pid, argv[0], &fa, NULL, argv, environ);
-    posix_spawn_file_actions_destroy(&fa);
+    struct fnd_process p;
+    memset(&p, 0, sizeof(p));
+    int rc = fnd_process_start(argv, chdir_path, &p);
     if (rc != 0) {
         if (ae && ae->w)
             report_error(ae->w->ctx, ae->w, argv[0], rc);
         return 127;
     }
-    int status = 0;
-    for (;;) {
-        pid_t wr = waitpid(pid, &status, 0);
-        if (wr == pid)
-            break;
-        if (wr < 0 && errno == EINTR) {
-            if (atomic_load_explicit(&g_signal_stop, memory_order_relaxed) != 0)
-                kill(pid, SIGTERM);
-            continue;
-        }
-        return 127;
-    }
-    if (WIFEXITED(status))
-        return WEXITSTATUS(status);
-    if (WIFSIGNALED(status))
-        return 128 + WTERMSIG(status);
-    return 1;
+    struct traverse_ctx *sctx = (ae && ae->w) ? ae->w->ctx : NULL;
+    return fnd_process_wait(&p, process_stop_requested_cb, sctx);
 }
 
 static void exec_spec_add_pending(struct exec_spec *spec, const char *path,
                                   const char *chdir_path) {
-    pthread_mutex_lock(&spec->lock);
+    fnd_mutex_lock(&spec->lock);
     if (spec->npending == spec->pending_cap) {
         spec->pending_cap = spec->pending_cap ? spec->pending_cap * 2 : 16;
         spec->pending = xrealloc(spec->pending,
@@ -955,7 +922,7 @@ static void exec_spec_add_pending(struct exec_spec *spec, const char *path,
     spec->pending[spec->npending] = xstrdup(path);
     spec->pending_dirs[spec->npending] = chdir_path ? xstrdup(chdir_path) : NULL;
     spec->npending++;
-    pthread_mutex_unlock(&spec->lock);
+    fnd_mutex_unlock(&spec->lock);
 }
 
 static void exec_derive_execdir(const struct eval_ctx *e, char **chdir_out,
@@ -988,8 +955,8 @@ static int action_run_exec(struct eval_ctx *e, struct exec_spec *spec) {
     }
     if (spec->batch) {
         exec_spec_add_pending(spec, path_arg, spec->execdir ? chdir_path : NULL);
-        free(path_arg);
-        free(chdir_path);
+        fnd_free(path_arg);
+        fnd_free(chdir_path);
         return 0;
     }
     char *paths[1] = { path_arg };
@@ -998,8 +965,8 @@ static int action_run_exec(struct eval_ctx *e, struct exec_spec *spec) {
     (void)argc;
     int rc = spawn_command(argv, chdir_path, ae);
     free_exec_argv(argv);
-    free(path_arg);
-    free(chdir_path);
+    fnd_free(path_arg);
+    fnd_free(chdir_path);
     return rc;
 }
 
@@ -1056,7 +1023,7 @@ static void *parallel_spawn_worker(void *arg) {
 static void run_spawn_jobs(struct job_list *jl, bool parallel, int concurrency,
                            struct action_env *ae) {
     if (jl->n == 0) {
-        free(jl->v);
+        fnd_free(jl->v);
         return;
     }
     if (!parallel || concurrency <= 1 || jl->n <= 1) {
@@ -1074,26 +1041,26 @@ static void run_spawn_jobs(struct job_list *jl, bool parallel, int concurrency,
         pc.jobs = jl->v;
         pc.njobs = jl->n;
         atomic_init(&pc.next, 0);
-        pthread_t *tids = xcalloc((size_t)nt, sizeof(*tids));
+        fnd_thread_t *tids = xcalloc((size_t)nt, sizeof(*tids));
         int started = 0;
         for (int i = 0; i < nt; i++) {
-            if (pthread_create(&tids[started], NULL, parallel_spawn_worker,
-                               &pc) == 0)
+            if (fnd_thread_create(&tids[started], parallel_spawn_worker,
+                                  &pc) == 0)
                 started++;
         }
         for (int i = 0; i < started; i++)
-            pthread_join(tids[i], NULL);
+            fnd_thread_join(tids[i], NULL);
         if (started == 0) {
             for (size_t i = 0; i < jl->n; i++)
                 (void)spawn_command(jl->v[i].argv, jl->v[i].chdir, ae);
         }
-        free(tids);
+        fnd_free(tids);
     }
     for (size_t i = 0; i < jl->n; i++) {
         free_exec_argv(jl->v[i].argv);
-        free(jl->v[i].chdir);
+        fnd_free(jl->v[i].chdir);
     }
-    free(jl->v);
+    fnd_free(jl->v);
 }
 
 static void flush_exec_spec(struct action_env *ae, struct exec_spec *spec,
@@ -1101,17 +1068,17 @@ static void flush_exec_spec(struct action_env *ae, struct exec_spec *spec,
                             int concurrency) {
     if (!spec || !spec->batch)
         return;
-    pthread_mutex_lock(&spec->lock);
+    fnd_mutex_lock(&spec->lock);
     size_t n = spec->npending;
     char **paths = spec->pending;
     char **dirs = spec->pending_dirs;
     spec->pending = NULL;
     spec->pending_dirs = NULL;
     spec->npending = spec->pending_cap = 0;
-    pthread_mutex_unlock(&spec->lock);
+    fnd_mutex_unlock(&spec->lock);
     if (n == 0) {
-        free(paths);
-        free(dirs);
+        fnd_free(paths);
+        fnd_free(dirs);
         return;
     }
     struct job_list jl = {0};
@@ -1148,17 +1115,17 @@ static void flush_exec_spec(struct action_env *ae, struct exec_spec *spec,
                     jobs_push(&jl, argv, cdir);
                 else
                     free_exec_argv(argv);
-                free(sub);
+                fnd_free(sub);
             }
             i = j;
         }
         for (size_t k = 0; k < n; k++) {
-            free(ents[k].path);
-            free(ents[k].chdir);
+            fnd_free(ents[k].path);
+            fnd_free(ents[k].chdir);
         }
-        free(ents);
-        free(paths);
-        free(dirs);
+        fnd_free(ents);
+        fnd_free(paths);
+        fnd_free(dirs);
     } else {
         size_t max = batch_size ? batch_size : n;
         for (size_t start = 0; start < n; start += max) {
@@ -1171,12 +1138,12 @@ static void flush_exec_spec(struct action_env *ae, struct exec_spec *spec,
             jobs_push(&jl, argv, NULL);
         }
         for (size_t i = 0; i < n; i++)
-            free(paths[i]);
-        free(paths);
+            fnd_free(paths[i]);
+        fnd_free(paths);
         if (dirs) {
             for (size_t i = 0; i < n; i++)
-                free(dirs[i]);
-            free(dirs);
+                fnd_free(dirs[i]);
+            fnd_free(dirs);
         }
     }
     run_spawn_jobs(&jl, parallel, concurrency, ae);
@@ -1230,19 +1197,19 @@ static void flush_deferred_deletes(struct traverse_ctx *ctx) {
         return;
     qsort(ctx->deletes, ctx->ndeletes, sizeof(*ctx->deletes), delete_item_cmp);
     for (size_t i = 0; i < ctx->ndeletes; i++) {
-        if (rmdir(ctx->deletes[i].path) < 0) {
+        if (fnd_rmdir(ctx->deletes[i].path) < 0) {
             int err = errno;
             ctx->post_errors++;
             if (!ctx->opt->quiet) {
-                pthread_mutex_lock(&ctx->err_lock);
+                fnd_mutex_lock(&ctx->err_lock);
                 fprintf(stderr, "fnd: %s: %s\n", ctx->deletes[i].path,
                         strerror(err));
-                pthread_mutex_unlock(&ctx->err_lock);
+                fnd_mutex_unlock(&ctx->err_lock);
             }
         }
-        free(ctx->deletes[i].path);
+        fnd_free(ctx->deletes[i].path);
     }
-    free(ctx->deletes);
+    fnd_free(ctx->deletes);
     ctx->deletes = NULL;
     ctx->ndeletes = ctx->delete_cap = 0;
 }
@@ -1271,8 +1238,8 @@ static void flush_deferred_evals(struct traverse_ctx *ctx) {
     for (size_t i = 0; i < ctx->ndefers; i++) {
         struct deferred_eval *d = &ctx->defers[i];
         if (stop_requested(ctx)) {
-            free(d->fs_path);
-            free(d->disp_path);
+            fnd_free(d->fs_path);
+            fnd_free(d->disp_path);
             continue;
         }
         const char *name = path_basename(d->disp_path);
@@ -1292,12 +1259,13 @@ static void flush_deferred_evals(struct traverse_ctx *ctx) {
         e.depth = d->depth;
         e.kind = d->kind;
         e.d_type = d->d_type;
-        e.dirfd = -1;
+        e.dirfd = FND_INVALID_HANDLE;
         e.stat_name = NULL;
         e.use_path_stat = true;
         e.follow = opt->follow;
         e.stat_flags = (opt->follow || opt->follow_cmdline)
-                           ? 0 : (AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT);
+                           ? 0
+                           : (FND_STAT_NOFOLLOW | FND_STAT_NO_AUTOMOUNT);
         if (d->st_valid) {
             e.stx_buf = d->stx;
             e.stx = &e.stx_buf;
@@ -1327,10 +1295,10 @@ static void flush_deferred_evals(struct traverse_ctx *ctx) {
             uint32_t mode = e.st_valid ? e.stx->stx_mode : 0;
             record_result(w, outp, out_len, d->kind, mode);
         }
-        free(d->fs_path);
-        free(d->disp_path);
+        fnd_free(d->fs_path);
+        fnd_free(d->disp_path);
     }
-    free(ctx->defers);
+    fnd_free(ctx->defers);
     ctx->defers = NULL;
     ctx->ndefers = ctx->defer_cap = 0;
     out_buf_flush(&w->outbuf, &ctx->out);
@@ -1341,7 +1309,7 @@ static void flush_deferred_evals(struct traverse_ctx *ctx) {
 /* Process a single root entry (used for find root precheck non-directories). */
 
 static bool process_root_entry(struct worker *w, struct work_item *it,
-                               const struct statx *stx, unsigned kind) {
+                               const struct fnd_stat *stx, unsigned kind) {
     struct traverse_ctx *ctx = w->ctx;
     const struct options *opt = ctx->opt;
     if (it->depth < opt->min_depth || it->depth > opt->max_depth)
@@ -1369,10 +1337,11 @@ static bool process_root_entry(struct worker *w, struct work_item *it,
     e.depth = 0;
     e.kind = kind;
     e.d_type = 0;
-    e.dirfd = -1;
+    e.dirfd = FND_INVALID_HANDLE;
     e.use_path_stat = true;
     e.stat_flags = (opt->follow || opt->follow_cmdline)
-                       ? 0 : (AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT);
+                       ? 0
+                       : (FND_STAT_NOFOLLOW | FND_STAT_NO_AUTOMOUNT);
     e.stx_buf = *stx;
     e.stx = &e.stx_buf;
     e.st_valid = true;
@@ -1402,18 +1371,19 @@ static bool process_root_entry(struct worker *w, struct work_item *it,
 static int root_stat_flags(const struct options *opt) {
     if (opt->follow || opt->follow_cmdline)
         return 0;
-    return AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT;
+    return FND_STAT_NOFOLLOW | FND_STAT_NO_AUTOMOUNT;
 }
 
-static void process_dens(struct worker *w, struct work_item *it, int dirfd,
-                          struct dent_ref *dents, size_t effective,
+static void process_dens(struct worker *w, struct work_item *it,
+                          fnd_handle dirfd,
+                          struct fnd_dirent *dents, size_t effective,
                           struct ignore_set *cur_set, bool git_for_children,
                           struct id_node *cur_chain) {
     struct traverse_ctx *ctx = w->ctx;
     const struct options *opt = ctx->opt;
     if (effective == 0)
         return;
-    int stat_flags = opt->follow ? 0 : (AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT);
+    int stat_flags = opt->follow ? 0 : (FND_STAT_NOFOLLOW | FND_STAT_NO_AUTOMOUNT);
     bool want_stat = opt->expr_needs_stat || ctx->out.color;
     bool want_size_target = !opt->follow && opt->expr &&
                             expr_needs_symlink_target(opt->expr);
@@ -1445,7 +1415,7 @@ static void process_dens(struct worker *w, struct work_item *it, int dirfd,
     if (want_size_target) {
         size_t nsym = 0;
         for (size_t i = 0; i < effective; i++) {
-            if (dents[i].d_type == DT_LNK)
+            if (dents[i].d_type == FND_DT_LNK)
                 nsym++;
         }
         if (nsym > 0) {
@@ -1466,7 +1436,7 @@ static void process_dens(struct worker *w, struct work_item *it, int dirfd,
             size_t m = 0;
             for (size_t i = 0; i < effective; i++) {
                 w->target_idx[i] = -1;
-                if (dents[i].d_type == DT_LNK) {
+                if (dents[i].d_type == FND_DT_LNK) {
                     w->target_idx[i] = (int)m;
                     w->target_names[m] = dents[i].name;
                     m++;
@@ -1483,7 +1453,7 @@ static void process_dens(struct worker *w, struct work_item *it, int dirfd,
     for (size_t i = 0; i < effective; i++) {
         if ((i & 0x3F) == 0 && stop_requested(ctx))
             break;
-        struct dent_ref *ref = &dents[i];
+        struct fnd_dirent *ref = &dents[i];
         const char *name = ref->name;
         size_t name_len = ref->name_len;
 
@@ -1496,8 +1466,8 @@ static void process_dens(struct worker *w, struct work_item *it, int dirfd,
         uint32_t depth = it->depth + 1;
         w->stats.entries_scanned++;
 
-        struct statx local_stx;
-        struct statx *estx = NULL;
+        struct fnd_stat local_stx;
+        struct fnd_stat *estx = NULL;
         bool est_valid = false, est_failed = false;
         if (want_stat) {
             estx = &w->batch_stx[i];
@@ -1508,7 +1478,7 @@ static void process_dens(struct worker *w, struct work_item *it, int dirfd,
         }
 
         unsigned kind = kind_from_dtype(ref->d_type);
-        if (opt->follow && ref->d_type == DT_LNK) {
+        if (opt->follow && ref->d_type == FND_DT_LNK) {
             if (!est_valid && !est_failed) {
                 if (entry_stat_sync(w, dirfd, name, 0, &local_stx)) {
                     estx = &local_stx;
@@ -1536,9 +1506,8 @@ static void process_dens(struct worker *w, struct work_item *it, int dirfd,
 
         bool is_dir = (kind == KIND_DIR);
 
-        if (opt->follow && ref->d_type == DT_LNK && is_dir && est_valid && estx) {
-            uint64_t tdev = (uint64_t)makedev(estx->stx_dev_major,
-                                              estx->stx_dev_minor);
+        if (opt->follow && ref->d_type == FND_DT_LNK && is_dir && est_valid && estx) {
+            uint64_t tdev = fnd_stat_dev(estx);
             if (id_chain_contains(cur_chain, tdev, estx->stx_ino)) {
                 if (opt->find_mode)
                     report_error(ctx, w, disp_entry, ELOOP);
@@ -1644,13 +1613,11 @@ static void process_dens(struct worker *w, struct work_item *it, int dirfd,
 
         if (is_dir && depth < opt->max_depth && !skip_descend &&
             !stop_requested(ctx)) {
-            int pre_fd = -1;
+            fnd_handle pre_fd = FND_INVALID_HANDLE;
             bool ok = true;
             if (fs_len >= FND_PATH_FD_THRESHOLD) {
-                int cflags = O_RDONLY | O_DIRECTORY | O_CLOEXEC |
-                             (opt->follow ? 0 : O_NOFOLLOW);
-                pre_fd = openat(dirfd, name, cflags);
-                if (pre_fd < 0) {
+                pre_fd = fnd_dir_open_at(dirfd, name, opt->follow);
+                if (!fnd_handle_valid(pre_fd)) {
                     int err = errno;
                     if (err == EINTR && stop_requested(ctx))
                         ;
@@ -1687,29 +1654,29 @@ static void process_item(struct worker *w, struct work_item *it) {
         return;
 
     if (it->batch_dents) {
-        int dirfd = it->dirfd;
-        it->dirfd = -1;
-        if (dirfd < 0)
-            dirfd = open(it->fs_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dirfd < 0) {
+        fnd_handle dirfd = it->dirfd;
+        it->dirfd = FND_INVALID_HANDLE;
+        if (!fnd_handle_valid(dirfd))
+            dirfd = fnd_dir_open(it->fs_path, true);
+        if (!fnd_handle_valid(dirfd)) {
             const char *epath = (it->disp_path && *it->disp_path)
                                   ? it->disp_path : it->fs_path;
             report_dir_error(ctx, w, epath, errno);
             return;
         }
         struct ignore_set *set = it->ignore_loaded ? it->ignore : NULL;
-        process_dens(w, it, dirfd, (struct dent_ref *)it->batch_dents,
+        process_dens(w, it, dirfd, (struct fnd_dirent *)it->batch_dents,
                      it->batch_count, set, it->in_git_repo, it->chain);
-        close(dirfd);
+        fnd_handle_close(dirfd);
         return;
     }
 
     bool path_long = strlen(it->fs_path) >= FND_PATH_FD_THRESHOLD;
 
     if (opt->find_mode && it->is_root) {
-        struct statx rstx;
-        int flags = (int)root_stat_flags(opt);
-        if (statx(AT_FDCWD, it->fs_path, flags, STATX_BASIC_STATS, &rstx) == 0) {
+        struct fnd_stat rstx;
+        int flags = root_stat_flags(opt);
+        if (fnd_stat_path(it->fs_path, flags, &rstx) == 0) {
             unsigned k = kind_from_mode(rstx.stx_mode);
             if (!entry_is_dir_kind(k)) {
                 (void)process_root_entry(w, it, &rstx, k);
@@ -1723,21 +1690,21 @@ static void process_item(struct worker *w, struct work_item *it) {
         }
     }
 
-    int dirfd;
-    if (it->dirfd >= 0) {
+    fnd_handle dirfd;
+    if (fnd_handle_valid(it->dirfd)) {
         dirfd = it->dirfd;
-        it->dirfd = -1;
+        it->dirfd = FND_INVALID_HANDLE;
     } else {
-        dirfd = open(it->fs_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        dirfd = fnd_dir_open(it->fs_path, true);
     }
-    if (dirfd < 0) {
+    if (!fnd_handle_valid(dirfd)) {
         int err = errno;
         if (err == EINTR && stop_requested(ctx))
             return;
         if (opt->find_mode && it->is_root && err == ENOTDIR) {
-            struct statx rstx;
-            int flags = (int)root_stat_flags(opt);
-            if (statx(AT_FDCWD, it->fs_path, flags, STATX_BASIC_STATS, &rstx) == 0) {
+            struct fnd_stat rstx;
+            int flags = root_stat_flags(opt);
+            if (fnd_stat_path(it->fs_path, flags, &rstx) == 0) {
                 process_root_entry(w, it, &rstx, kind_from_mode(rstx.stx_mode));
                 return;
             }
@@ -1753,30 +1720,29 @@ static void process_item(struct worker *w, struct work_item *it) {
     bool own_chain = false;
     if ((opt->follow || (opt->follow_cmdline && it->is_root) ||
          opt->one_file_system)) {
-        struct stat st;
-        if (fstat(dirfd, &st) == 0) {
+        struct fnd_stat st;
+        if (fnd_fstat_handle(dirfd, &st) == 0) {
+            uint64_t dev = fnd_stat_dev(&st);
             if (opt->one_file_system) {
                 if (!it->root_dev_set) {
-                    it->root_dev = (uint64_t)st.st_dev;
+                    it->root_dev = dev;
                     it->root_dev_set = true;
-                } else if (!it->is_root && (uint64_t)st.st_dev != it->root_dev) {
-                    close(dirfd);
+                } else if (!it->is_root && dev != it->root_dev) {
+                    fnd_handle_close(dirfd);
                     return;
                 }
             }
             if (opt->follow || (opt->follow_cmdline && it->is_root)) {
-                if (id_chain_contains(it->chain, (uint64_t)st.st_dev,
-                                      (uint64_t)st.st_ino)) {
+                if (id_chain_contains(it->chain, dev, st.stx_ino)) {
                     if (opt->find_mode)
                         report_error(ctx, w,
                                      (it->disp_path && *it->disp_path) ? it->disp_path
                                                                       : it->fs_path,
                                      ELOOP);
-                    close(dirfd);
+                    fnd_handle_close(dirfd);
                     return;
                 }
-                cur_chain = id_node_new(it->chain, (uint64_t)st.st_dev,
-                                        (uint64_t)st.st_ino);
+                cur_chain = id_node_new(it->chain, dev, st.stx_ino);
                 own_chain = true;
             }
         }
@@ -1812,14 +1778,31 @@ static void process_item(struct worker *w, struct work_item *it) {
         w->dent_cap = DENT_INIT_SIZE;
         w->dent_buf = xmalloc(w->dent_cap);
     }
+    if (!w->name_buf) {
+        w->name_cap = 64 * 1024;
+        w->name_buf = xmalloc(w->name_cap);
+    }
 
     for (;;) {
         if (stop_requested(ctx))
             break;
         uint64_t t_scan0 = measure ? now_monotonic_ns() : 0;
-        size_t read_sz = w->dent_cap;
-        ssize_t n = syscall(SYS_getdents64, dirfd, w->dent_buf, read_sz);
-        if (n < 0) {
+        size_t out_cap = w->dent_cap / 16 + 8;
+        if (out_cap > MAX_DENTS)
+            out_cap = MAX_DENTS;
+        if (out_cap < 64)
+            out_cap = 64;
+        if (w->dents_cap < out_cap) {
+            w->dents_cap = out_cap;
+            w->dents = xrealloc(w->dents,
+                                w->dents_cap * sizeof(*w->dents));
+        }
+        size_t cnt = 0;
+        size_t raw_used = 0;
+        int rrc = fnd_dir_read_batch(dirfd, w->dent_buf, w->dent_cap,
+                                     w->name_buf, w->name_cap, w->dents,
+                                     out_cap, &cnt, &raw_used);
+        if (rrc < 0) {
             if (errno == EINTR)
                 continue;
             if (measure)
@@ -1831,62 +1814,44 @@ static void process_item(struct worker *w, struct work_item *it) {
             break;
         }
         w->stats.getdents_calls++;
-        if (n == 0) {
+        if (rrc == 0) {
             if (measure)
                 w->stats.ns_scan += now_monotonic_ns() - t_scan0;
             break;
         }
-        if ((size_t)n >= read_sz * 3 / 4 && w->dent_cap < DENT_BUF_SIZE) {
+        if (raw_used >= w->dent_cap * 3 / 4 &&
+            w->dent_cap < DENT_BUF_SIZE) {
             w->dent_cap = DENT_BUF_SIZE;
             w->dent_buf = xrealloc(w->dent_buf, w->dent_cap);
         }
+        if (cnt == 0) {
+            if (measure)
+                w->stats.ns_scan += now_monotonic_ns() - t_scan0;
+            continue;
+        }
 
-        size_t cnt = 0;
-        size_t pos = 0;
         bool saw_git = false;
         unsigned ign_mask = 0;
-        while (pos + offsetof(struct linux_dirent64, d_name) + 1 <= (size_t)n) {
-            struct linux_dirent64 *de = (void *)(w->dent_buf + pos);
-            if (de->d_reclen < offsetof(struct linux_dirent64, d_name) + 1 ||
-                pos + de->d_reclen > (size_t)n)
-                break;
-            const char *nm = de->d_name;
-            size_t nmlen = strnlen(nm, de->d_reclen -
-                                       offsetof(struct linux_dirent64, d_name));
-            if ((nmlen == 1 && nm[0] == '.') ||
-                (nmlen == 2 && nm[0] == '.' && nm[1] == '.')) {
-                pos += de->d_reclen;
-                continue;
-            }
-            if (opt->ignore_enabled && nmlen >= 4 && nm[0] == '.') {
-                if (nmlen == 4 && memcmp(nm, ".git", 4) == 0) {
-                    saw_git = true;
-                    ign_mask |= IGN_PRESENT_GIT;
-                } else if (nmlen == 10 && memcmp(nm, ".gitignore", 10) == 0) {
-                    ign_mask |= IGN_PRESENT_GITIGNORE;
-                } else if (nmlen == 7 && memcmp(nm, ".ignore", 7) == 0) {
-                    ign_mask |= IGN_PRESENT_IGNORE;
-                } else if (nmlen == 9 && memcmp(nm, ".fdignore", 9) == 0) {
-                    ign_mask |= IGN_PRESENT_FDIGNORE;
+        if (opt->ignore_enabled) {
+            for (size_t i = 0; i < cnt; i++) {
+                const char *nm = w->dents[i].name;
+                size_t nmlen = w->dents[i].name_len;
+                if (nmlen >= 4 && nm[0] == '.') {
+                    if (nmlen == 4 && memcmp(nm, ".git", 4) == 0) {
+                        saw_git = true;
+                        ign_mask |= IGN_PRESENT_GIT;
+                    } else if (nmlen == 10 &&
+                               memcmp(nm, ".gitignore", 10) == 0) {
+                        ign_mask |= IGN_PRESENT_GITIGNORE;
+                    } else if (nmlen == 7 &&
+                               memcmp(nm, ".ignore", 7) == 0) {
+                        ign_mask |= IGN_PRESENT_IGNORE;
+                    } else if (nmlen == 9 &&
+                               memcmp(nm, ".fdignore", 9) == 0) {
+                        ign_mask |= IGN_PRESENT_FDIGNORE;
+                    }
                 }
             }
-            if (cnt < MAX_DENTS) {
-                if (cnt >= w->dents_cap) {
-                    size_t ncap = w->dents_cap ? w->dents_cap * 2 : 1024;
-                    if (ncap > MAX_DENTS)
-                        ncap = MAX_DENTS;
-                    w->dents = xrealloc(w->dents,
-                                        ncap * sizeof(*w->dents));
-                    w->dents_cap = ncap;
-                }
-                w->dents[cnt].name = nm;
-                w->dents[cnt].name_len = nmlen;
-                w->dents[cnt].d_off = de->d_off;
-                w->dents[cnt].ino = de->d_ino;
-                w->dents[cnt].d_type = de->d_type;
-                cnt++;
-            }
-            pos += de->d_reclen;
         }
 
         if (opt->ignore_enabled && !ignore_ready && cnt > 0) {
@@ -1897,8 +1862,11 @@ static void process_item(struct worker *w, struct work_item *it) {
                 it->in_git_repo = in_git;
                 need_prepare_root = false;
             }
-            bool complete = (cnt < MAX_DENTS) &&
-                            ((size_t)n < read_sz - 1024);
+#ifdef _WIN32
+            bool complete = false;
+#else
+            bool complete = cnt < out_cap && raw_used < w->dent_cap - 1024;
+#endif
             unsigned mask = complete ? ign_mask : IGN_PRESENT_ALL;
             cur_set = ignore_set_enter_mask(it->ignore, it->fs_path, dirfd,
                                             &in_git, &ic, mask);
@@ -1936,11 +1904,11 @@ static void process_item(struct worker *w, struct work_item *it) {
                 b->root_dev_set = it->root_dev_set;
                 b->batch_count = bcount;
                 b->batch_names = xmalloc(names_len ? names_len : 1);
-                b->batch_dents = xcalloc(bcount, sizeof(struct dent_ref));
-                struct dent_ref *bd = b->batch_dents;
+                b->batch_dents = xcalloc(bcount, sizeof(struct fnd_dirent));
+                struct fnd_dirent *bd = b->batch_dents;
                 char *np = b->batch_names;
                 for (size_t j = 0; j < bcount; j++) {
-                    struct dent_ref *src = &w->dents[start + j];
+                    struct fnd_dirent *src = &w->dents[start + j];
                     memcpy(np, src->name, src->name_len);
                     np[src->name_len] = '\0';
                     bd[j].name = np;
@@ -1950,7 +1918,7 @@ static void process_item(struct worker *w, struct work_item *it) {
                     bd[j].d_type = src->d_type;
                     np += src->name_len + 1;
                 }
-                b->dirfd = dup(dirfd);
+                b->dirfd = fnd_dir_dup(dirfd);
                 ctx_submit(ctx, NULL, b);
             }
             continue;
@@ -1966,7 +1934,7 @@ cleanup:
         ignore_set_unref(cur_set);
     if (own_chain)
         id_node_unref(cur_chain);
-    close(dirfd);
+    fnd_handle_close(dirfd);
 }
 
 static void worker_run_item(struct worker *w, struct work_item *it) {
@@ -1990,7 +1958,7 @@ static void worker_loop(struct worker *w) {
         if (atomic_load_explicit(&ctx->outstanding, memory_order_acquire) == 0)
             break;
         uint64_t idle0 = now_monotonic_ns();
-        pthread_mutex_lock(&ctx->wake_lock);
+        fnd_mutex_lock(&ctx->wake_lock);
         uint64_t gen = atomic_load_explicit(&ctx->wake_gen,
                                             memory_order_seq_cst);
         atomic_fetch_add_explicit(&ctx->sleepers, 1, memory_order_seq_cst);
@@ -2002,11 +1970,11 @@ static void worker_loop(struct worker *w) {
                    !stop_requested(ctx) &&
                    atomic_load_explicit(&ctx->outstanding,
                                         memory_order_acquire) > 0) {
-                pthread_cond_wait(&ctx->wake_cond, &ctx->wake_lock);
+                fnd_cond_wait(&ctx->wake_cond, &ctx->wake_lock);
             }
         }
         atomic_fetch_sub_explicit(&ctx->sleepers, 1, memory_order_seq_cst);
-        pthread_mutex_unlock(&ctx->wake_lock);
+        fnd_mutex_unlock(&ctx->wake_lock);
         if (got) {
             w->stats.ns_idle += now_monotonic_ns() - idle0;
             worker_run_item(w, it);
@@ -2034,10 +2002,10 @@ static void *worker_thread(void *arg) {
 
 static void ctx_spawn_helpers(struct traverse_ctx *ctx) {
     for (int i = 1; i < ctx->nthreads; i++) {
-        if (pthread_create(&ctx->threads[i], NULL, worker_thread,
-                           &ctx->workers[i]) != 0) {
+        if (fnd_thread_create(&ctx->threads[i], worker_thread,
+                              &ctx->workers[i]) != 0) {
             fprintf(stderr, "fnd: failed to create worker thread\n");
-            ctx->threads[i] = 0;
+            ctx->threads[i] = (fnd_thread_t){0};
         }
     }
 }
@@ -2071,17 +2039,18 @@ static void worker_destroy(struct worker *w) {
     uring_worker_exit(&w->uw);
     regex_thread_free(&w->rx);
     out_buf_free(&w->outbuf);
-    free(w->dent_buf);
-    free(w->dents);
-    free(w->fs_buf);
-    free(w->disp_buf);
-    free(w->stat_names);
-    free(w->batch_stx);
-    free(w->batch_err);
-    free(w->target_names);
-    free(w->target_stx);
-    free(w->target_err);
-    free(w->target_idx);
+    fnd_free(w->dent_buf);
+    fnd_free(w->name_buf);
+    fnd_free(w->dents);
+    fnd_free(w->fs_buf);
+    fnd_free(w->disp_buf);
+    fnd_free(w->stat_names);
+    fnd_free(w->batch_stx);
+    fnd_free(w->batch_err);
+    fnd_free(w->target_names);
+    fnd_free(w->target_stx);
+    fnd_free(w->target_err);
+    fnd_free(w->target_idx);
 }
 
 static bool stats_json_requested(void) {
@@ -2163,13 +2132,13 @@ static void debug_log(const char *fmt, ...) {
     if (!env || !*env || strcmp(env, "0") == 0)
         return;
     va_list ap;
-    flockfile(stderr);
+    fnd_file_lock(stderr);
     fprintf(stderr, "fnd debug: ");
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);
-    funlockfile(stderr);
+    fnd_file_unlock(stderr);
 }
 
 int traverse_run(const struct options *opt) {
@@ -2178,8 +2147,9 @@ int traverse_run(const struct options *opt) {
     if (!opt->find_mode) {
         size_t valid = 0;
         for (size_t i = 0; i < opt->nroots; i++) {
-            struct stat st;
-            if (stat(opt->roots[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+            struct fnd_stat st;
+            if (fnd_stat_path(opt->roots[i], 0, &st) == 0 &&
+                FND_S_ISDIR(st.stx_mode)) {
                 valid++;
                 continue;
             }
@@ -2199,13 +2169,7 @@ int traverse_run(const struct options *opt) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.opt = opt;
     atomic_store_explicit(&g_signal_stop, 0, memory_order_relaxed);
-    struct sigaction sa, old_int, old_term;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = fnd_signal_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    sigaction(SIGINT, &sa, &old_int);
-    sigaction(SIGTERM, &sa, &old_term);
+    fnd_signal_install(fnd_signal_handler);
     ctx.now_sec = now_realtime_ns() / 1000000000ull;
     uint64_t t0 = now_monotonic_ns();
 
@@ -2225,16 +2189,14 @@ int traverse_run(const struct options *opt) {
 
     output_init(&ctx.out, opt);
     ctx.out.stop_flag = &ctx.stop;
-    if (gethostname(ctx.hostname, sizeof(ctx.hostname) - 1) != 0)
+    if (!fnd_get_hostname(ctx.hostname, sizeof(ctx.hostname)))
         ctx.hostname[0] = '\0';
-    else
-        ctx.hostname[sizeof(ctx.hostname) - 1] = '\0';
-    ctx.cwd_str = getcwd(NULL, 0);
+    ctx.cwd_str = fnd_getcwd();
     gq_init(&ctx.gq);
-    pthread_mutex_init(&ctx.err_lock, NULL);
-    pthread_mutex_init(&ctx.file_out_lock, NULL);
-    pthread_mutex_init(&ctx.wake_lock, NULL);
-    pthread_cond_init(&ctx.wake_cond, NULL);
+    fnd_mutex_init(&ctx.err_lock);
+    fnd_mutex_init(&ctx.file_out_lock);
+    fnd_mutex_init(&ctx.wake_lock);
+    fnd_cond_init(&ctx.wake_cond);
     uring_global_init(&ctx.ug);
     debug_log("start threads=%d roots=%zu shard_chunk=%u uring_available=%d "
               "statx_ok=%d depth=%u simd=%s",
@@ -2247,7 +2209,7 @@ int traverse_run(const struct options *opt) {
     atomic_init(&ctx.stop, false);
     atomic_init(&ctx.quit, false);
     atomic_init(&ctx.results, 0);
-    pthread_mutex_init(&ctx.delete_lock, NULL);
+    fnd_mutex_init(&ctx.delete_lock);
     ctx.root_disp_paths = opt->nroots ? xcalloc(opt->nroots, sizeof(char *)) : NULL;
     ctx.nroot_paths = opt->nroots;
 
@@ -2260,8 +2222,9 @@ int traverse_run(const struct options *opt) {
     for (size_t i = 0; i < opt->nroots; i++) {
         const char *root = opt->roots[i];
         if (!opt->find_mode) {
-            struct stat st;
-            if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode))
+            struct fnd_stat st;
+            if (fnd_stat_path(root, 0, &st) != 0 ||
+                !FND_S_ISDIR(st.stx_mode))
                 continue;
         }
         char *fs_abs = lexical_abs(root);
@@ -2297,8 +2260,8 @@ int traverse_run(const struct options *opt) {
        startup costs while large directories still get parallelism. */
     worker_loop(&ctx.workers[0]);
     for (int i = 1; i < nthreads; i++) {
-        if (ctx.threads[i])
-            pthread_join(ctx.threads[i], NULL);
+        if (fnd_thread_valid(ctx.threads[i]))
+            fnd_thread_join(ctx.threads[i], NULL);
     }
 
     /* Strict -depth: evaluate deferred directories after children. */
@@ -2346,8 +2309,8 @@ int traverse_run(const struct options *opt) {
 
     for (int i = 0; i < nthreads; i++)
         worker_destroy(&ctx.workers[i]);
-    free(ctx.workers);
-    free(ctx.threads);
+    fnd_free(ctx.workers);
+    fnd_free(ctx.threads);
 
     /* Drain anything left in the global queue. */
     struct work_item *leftover = NULL;
@@ -2363,18 +2326,17 @@ int traverse_run(const struct options *opt) {
               (unsigned long long)total.errors);
 
     for (size_t i = 0; i < ctx.nroot_paths; i++)
-        free(ctx.root_disp_paths[i]);
-    free(ctx.root_disp_paths);
-    free(ctx.cwd_str);
-    pthread_mutex_destroy(&ctx.delete_lock);
-    pthread_mutex_destroy(&ctx.file_out_lock);
-    pthread_mutex_destroy(&ctx.err_lock);
-    pthread_cond_destroy(&ctx.wake_cond);
-    pthread_mutex_destroy(&ctx.wake_lock);
+        fnd_free(ctx.root_disp_paths[i]);
+    fnd_free(ctx.root_disp_paths);
+    fnd_free(ctx.cwd_str);
+    fnd_mutex_destroy(&ctx.delete_lock);
+    fnd_mutex_destroy(&ctx.file_out_lock);
+    fnd_mutex_destroy(&ctx.err_lock);
+    fnd_cond_destroy(&ctx.wake_cond);
+    fnd_mutex_destroy(&ctx.wake_lock);
     gq_destroy(&ctx.gq);
     output_destroy(&ctx.out);
-    sigaction(SIGINT, &old_int, NULL);
-    sigaction(SIGTERM, &old_term, NULL);
+    fnd_signal_uninstall();
     int sig = atomic_load_explicit(&g_signal_stop, memory_order_relaxed);
     if (sig != 0)
         return 128 + sig;

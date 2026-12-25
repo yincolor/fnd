@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdatomic.h>
-#include <pthread.h>
+#include "plat/thread.h"
 
 #if defined(__x86_64__) && defined(FND_ENABLE_SIMD) && \
     (defined(__GNUC__) || defined(__clang__))
@@ -18,7 +18,7 @@
 #define SIMD_AVX2 1
 
 static _Atomic int g_simd_mode = SIMD_AUTO;
-static pthread_once_t g_simd_once = PTHREAD_ONCE_INIT;
+static fnd_once_t g_simd_once = FND_ONCE_INIT;
 
 static inline unsigned char ascii_fold(unsigned char c) {
     return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
@@ -43,9 +43,9 @@ static void simd_mode_init(void) {
 
 static inline int simd_mode(void) {
     int mode = atomic_load_explicit(&g_simd_mode, memory_order_acquire);
-    if (__builtin_expect(mode != SIMD_AUTO, 1))
+    if (mode != SIMD_AUTO)
         return mode;
-    pthread_once(&g_simd_once, simd_mode_init);
+    fnd_once(&g_simd_once, simd_mode_init);
     return atomic_load_explicit(&g_simd_mode, memory_order_acquire);
 }
 
@@ -157,15 +157,34 @@ static const char *find_ci_avx2(const char *hay, size_t hlen,
 
 #endif /* FND_X86_AVX2_DISPATCH */
 
+static const char *find_mem(const char *hay, size_t hlen,
+                            const char *needle, size_t nlen) {
+    if (nlen == 0)
+        return hay;
+    if (nlen > hlen)
+        return NULL;
+    const char *p = hay;
+    size_t rem = hlen;
+    while (rem >= nlen) {
+        const char *m = memchr(p, (unsigned char)needle[0], rem - nlen + 1);
+        if (!m)
+            return NULL;
+        if (memcmp(m, needle, nlen) == 0)
+            return m;
+        size_t skip = (size_t)(m - p) + 1;
+        p += skip;
+        rem -= skip;
+    }
+    return NULL;
+}
+
 bool fnd_contains(const char *hay, size_t hlen,
                   const char *needle, size_t nlen) {
     if (nlen == 0)
         return true;
     if (nlen > hlen)
         return false;
-    if (nlen == 1)
-        return memchr(hay, needle[0], hlen) != NULL;
-    return memmem(hay, hlen, needle, nlen) != NULL;
+    return find_mem(hay, hlen, needle, nlen) != NULL;
 }
 
 bool fnd_contains_ci(const char *hay, size_t hlen,

@@ -66,8 +66,8 @@ void glob_init(struct glob_pat *g, const char *pattern, bool ci, bool path_mode)
 }
 
 void glob_free(struct glob_pat *g) {
-    free(g->poly);
-    free(g->lit);
+    fnd_free(g->poly);
+    fnd_free(g->lit);
     memset(g, 0, sizeof(*g));
 }
 

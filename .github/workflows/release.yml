@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to package (e.g. v0.5.0)'
+        description: 'Existing tag to package (e.g. v1.0.0)'
         required: true
         type: string
 
@@ -15,7 +15,108 @@ permissions:
   contents: write
 
 jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Resolve tag
+        id: tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          case "$tag" in
+            v*) ;;
+            *)
+              echo "::error::Tag must start with 'v': '$tag'" >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag: $tag (version ${tag#v})"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+
+      - name: Verify tag matches project version
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          TAG_VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          version="$(sed -n 's/^project(fnd VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)"
+          echo "project version: $version"
+          echo "tag version:     $TAG_VERSION"
+          if [ -z "$version" ] || [ "$version" != "$TAG_VERSION" ]; then
+            echo "::error::Tag $TAG does not match CMakeLists project version $version" >&2
+            exit 1
+          fi
+
+      - name: Configure (MSVC)
+        run: >
+          cmake -S . -B build
+          -G "Visual Studio 17 2022" -A x64
+          -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build (MSVC)
+        run: cmake --build build --config Release --parallel
+
+      - name: Test (MSVC)
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          & .\build\Release\fnd.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows executable
+        shell: pwsh
+        run: |
+          $zip = "fnd-${{ steps.tag.outputs.version }}-windows-x64.zip"
+          Compress-Archive -Path build/Release/fnd.exe -DestinationPath $zip -Force
+          Get-Item $zip | Format-Table Name, Length
+
+      - name: Smoke test packaged executable
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "fnd-zip-smoke"
+          $tree = Join-Path $env:RUNNER_TEMP "fnd-zip-tree"
+          Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $tree -ErrorAction SilentlyContinue
+          Expand-Archive -Path "fnd-${{ steps.tag.outputs.version }}-windows-x64.zip" -DestinationPath $dest
+          New-Item -ItemType Directory -Force $tree | Out-Null
+          Set-Content -Path (Join-Path $tree "a.txt") -Value "x"
+          $exe = Join-Path $dest "fnd.exe"
+          Push-Location $tree
+          try {
+            $out = & $exe --mode=find . -type f -name a.txt
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (($out -join "`n") -match "a\.txt")) {
+              Write-Error "packaged fnd.exe did not find a.txt"
+              exit 1
+            }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fnd-windows-${{ steps.tag.outputs.tag }}
+          path: fnd-${{ steps.tag.outputs.version }}-windows-x64.zip
+
   release:
+    needs: windows
     runs-on: ubuntu-latest
     steps:
       - name: Resolve tag
@@ -89,6 +190,12 @@ jobs:
           cpack -G RPM
           ls -lh ./*.deb ./*.rpm
 
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: fnd-windows-${{ steps.tag.outputs.tag }}
+          path: dist
+
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -96,6 +203,7 @@ jobs:
           path: |
             build/*.deb
             build/*.rpm
+            dist/*.zip
 
       - name: Create or update GitHub Release with packages
         uses: softprops/action-gh-release@v2
@@ -104,5 +212,6 @@ jobs:
           files: |
             build/*.deb
             build/*.rpm
+            dist/*.zip
           generate_release_notes: true
           fail_on_unmatched_files: true

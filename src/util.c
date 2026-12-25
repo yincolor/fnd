@@ -1,17 +1,63 @@
 #include "util.h"
+#include "plat/fs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
 #include <time.h>
-#include <unistd.h>
-#include <dirent.h>
 #include <limits.h>
-#include <sched.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+#ifdef FND_USE_MIMALLOC
+#include <mimalloc.h>
+#endif
+
+void *fnd_malloc(size_t n) {
+#ifdef FND_USE_MIMALLOC
+    return mi_malloc(n);
+#else
+    return malloc(n);
+#endif
+}
+
+void *fnd_calloc(size_t n, size_t sz) {
+#ifdef FND_USE_MIMALLOC
+    return mi_calloc(n, sz);
+#else
+    return calloc(n, sz);
+#endif
+}
+
+void *fnd_realloc(void *p, size_t n) {
+#ifdef FND_USE_MIMALLOC
+    return mi_realloc(p, n);
+#else
+    return realloc(p, n);
+#endif
+}
+
+void fnd_free(void *p) {
+#ifdef FND_USE_MIMALLOC
+    mi_free(p);
+#else
+    free(p);
+#endif
+}
 
 void *xmalloc(size_t n) {
-    void *p = malloc(n ? n : 1);
+    void *p = fnd_malloc(n ? n : 1);
     if (!p) {
         fputs("fnd: out of memory\n", stderr);
         abort();
@@ -20,7 +66,7 @@ void *xmalloc(size_t n) {
 }
 
 void *xcalloc(size_t n, size_t sz) {
-    void *p = calloc(n ? n : 1, sz ? sz : 1);
+    void *p = fnd_calloc(n ? n : 1, sz ? sz : 1);
     if (!p) {
         fputs("fnd: out of memory\n", stderr);
         abort();
@@ -29,7 +75,7 @@ void *xcalloc(size_t n, size_t sz) {
 }
 
 void *xrealloc(void *p, size_t n) {
-    void *q = realloc(p, n ? n : 1);
+    void *q = fnd_realloc(p, n ? n : 1);
     if (!q) {
         fputs("fnd: out of memory\n", stderr);
         abort();
@@ -51,16 +97,78 @@ char *xstrndup(const char *s, size_t n) {
     return p;
 }
 
+/* Length of the root prefix including its trailing separator where present:
+   "/" -> 1, "C:/" -> 3, "//server/share/" -> length through the share. */
+static size_t path_root_prefix_len(const char *p) {
+    if (!p || !*p)
+        return 0;
+#ifndef _WIN32
+    return p[0] == '/' ? 1 : 0;
+#else
+    if (p[0] == '/' || p[0] == '\\') {
+        if (p[1] == '/' || p[1] == '\\') {
+            size_t i = 2;
+            while (p[i] && p[i] != '/' && p[i] != '\\')
+                i++;
+            if (p[i])
+                i++;
+            while (p[i] && p[i] != '/' && p[i] != '\\')
+                i++;
+            if (p[i])
+                i++;
+            return i;
+        }
+        return 1;
+    }
+    if (isalpha((unsigned char)p[0]) && p[1] == ':') {
+        if (p[2] == '/' || p[2] == '\\')
+            return 3;
+        return 2;
+    }
+    return 0;
+#endif
+}
+
+bool path_is_abs(const char *p) {
+    if (!p || !*p)
+        return false;
+#ifdef _WIN32
+    if (p[0] == '/' || p[0] == '\\')
+        return true;
+    return isalpha((unsigned char)p[0]) && p[1] == ':' &&
+           (p[2] == '/' || p[2] == '\\');
+#else
+    return p[0] == '/';
+#endif
+}
+
+bool path_is_root(const char *p) {
+    if (!p || !*p)
+        return false;
+    size_t n = strlen(p);
+    size_t root = path_root_prefix_len(p);
+    while (n > root && (p[n - 1] == '/'
+#ifdef _WIN32
+                        || p[n - 1] == '\\'
+#endif
+                        ))
+        n--;
+    return n == root && root > 0;
+}
+
 char *path_join(const char *a, const char *b) {
     if (!a || !*a)
         return xstrdup(b);
     if (!b || !*b)
         return xstrdup(a);
     size_t al = strlen(a);
-    while (al > 1 && a[al - 1] == '/')
+    size_t min_a = path_root_prefix_len(a);
+    if (min_a == 0)
+        min_a = 1;
+    while (al > min_a && a[al - 1] == '/')
         al--;
     size_t bl = strlen(b);
-    bool need_slash = !(al == 1 && a[0] == '/');
+    bool need_slash = !(al > 0 && a[al - 1] == '/');
     char *out = xmalloc(al + (need_slash ? 1 : 0) + bl + 1);
     memcpy(out, a, al);
     size_t pos = al;
@@ -73,19 +181,31 @@ char *path_join(const char *a, const char *b) {
 
 char *path_trim_slashes(const char *path) {
     size_t n = strlen(path);
-    while (n > 1 && path[n - 1] == '/')
+    size_t min_len = path_root_prefix_len(path);
+    if (min_len < 1)
+        min_len = 1;
+    while (n > min_len && path[n - 1] == '/')
         n--;
-    return xstrndup(path, n);
+    char *out = xstrndup(path, n);
+#ifdef _WIN32
+    for (char *p = out; *p; p++) {
+        if (*p == '\\')
+            *p = '/';
+    }
+#endif
+    return out;
 }
 
 const char *path_basename(const char *path) {
     if (!path)
         return "";
     size_t n = strlen(path);
-    while (n > 1 && path[n - 1] == '/')
+    size_t root = path_root_prefix_len(path);
+    while (n > root && path[n - 1] == '/')
         n--;
-    const char *end = path + n;
-    const char *p = end;
+    if (n <= root)
+        return path + n;
+    const char *p = path + n;
     while (p > path && p[-1] != '/')
         p--;
     return p;
@@ -94,29 +214,48 @@ const char *path_basename(const char *path) {
 char *lexical_abs(const char *path) {
     char *full;
     if (!path || !*path) {
-        char *cwd = getcwd(NULL, 0);
-        if (!cwd)
+        char *cwd = fnd_getcwd();
+        if (!cwd) {
+#ifndef _WIN32
             return xstrdup("/");
+#else
+            return xstrdup(".");
+#endif
+        }
         return cwd;
     }
-    if (path[0] == '/') {
+    if (path_is_abs(path)) {
         full = xstrdup(path);
     } else {
-        char *cwd = getcwd(NULL, 0);
-        if (!cwd) {
-            free(cwd);
+        char *cwd = fnd_getcwd();
+        if (!cwd)
             return xstrdup(path);
-        }
         full = path_join(cwd, path);
-        free(cwd);
+        fnd_free(cwd);
+    }
+#ifdef _WIN32
+    for (char *p = full; *p; p++) {
+        if (*p == '\\')
+            *p = '/';
+    }
+#endif
+
+    size_t prefix = path_root_prefix_len(full);
+    if (prefix == 0) {
+        /* Keep compatibility with the historical POSIX normalization. */
+        size_t fl = strlen(full);
+        char *tmp = xmalloc(fl + 2);
+        tmp[0] = '/';
+        memcpy(tmp + 1, full, fl + 1);
+        fnd_free(full);
+        full = tmp;
+        prefix = 1;
     }
 
     size_t flen = strlen(full);
     char **parts = xmalloc((flen / 2 + 2) * sizeof(char *));
     size_t nparts = 0;
-    char *save = NULL;
-    char *copy = xstrdup(full);
-    /* Split on '/' manually to avoid strtok confusion. */
+    char *copy = xstrdup(full + prefix);
     char *p = copy;
     while (*p) {
         while (*p == '/')
@@ -137,14 +276,19 @@ char *lexical_abs(const char *path) {
             parts[nparts++] = start;
         }
     }
-    free(save);
 
-    size_t total = 1;
+    size_t total = prefix + 1;
     for (size_t i = 0; i < nparts; i++)
         total += strlen(parts[i]) + 1;
     char *out = xmalloc(total + 1);
     size_t pos = 0;
-    out[pos++] = '/';
+    memcpy(out, full, prefix);
+    pos = prefix;
+    if (pos == 0) {
+        out[pos++] = '/';
+    } else if (pos > 0 && out[pos - 1] != '/' && nparts > 0) {
+        out[pos++] = '/';
+    }
     for (size_t i = 0; i < nparts; i++) {
         size_t l = strlen(parts[i]);
         memcpy(out + pos, parts[i], l);
@@ -152,86 +296,49 @@ char *lexical_abs(const char *path) {
         if (i + 1 < nparts)
             out[pos++] = '/';
     }
+    if (pos == 0)
+        out[pos++] = '/';
     out[pos] = '\0';
-    free(parts);
-    free(copy);
-    free(full);
+    fnd_free(parts);
+    fnd_free(copy);
+    fnd_free(full);
     return out;
 }
 
-int available_cpus(void) {
-#ifdef CPU_COUNT
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-        int n = CPU_COUNT(&set);
-        if (n > 0)
-            return n;
-    }
-#endif
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n > 0 ? (int)n : 1;
-}
-
-int physical_cores(void) {
-    /* Read topology core_id / physical_package_id for each online cpu. */
-    DIR *d = opendir("/sys/devices/system/cpu");
-    if (d) {
-        struct { int pkg; int core; } seen[1024];
-        size_t nseen = 0;
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            if (strncmp(de->d_name, "cpu", 3) != 0 || !isdigit((unsigned char)de->d_name[3]))
-                continue;
-            char path[512];
-            snprintf(path, sizeof(path),
-                     "/sys/devices/system/cpu/%s/topology/core_id", de->d_name);
-            FILE *f = fopen(path, "r");
-            if (!f)
-                continue;
-            int core = -1;
-            if (fscanf(f, "%d", &core) != 1) {
-                fclose(f);
-                continue;
-            }
-            fclose(f);
-            snprintf(path, sizeof(path),
-                     "/sys/devices/system/cpu/%s/topology/physical_package_id", de->d_name);
-            int pkg = 0;
-            f = fopen(path, "r");
-            if (f) {
-                if (fscanf(f, "%d", &pkg) != 1)
-                    pkg = 0;
-                fclose(f);
-            }
-            bool dup = false;
-            for (size_t i = 0; i < nseen; i++) {
-                if (seen[i].pkg == pkg && seen[i].core == core) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup && nseen < sizeof(seen) / sizeof(seen[0]))
-                seen[nseen++] = (typeof(seen[0])){ pkg, core };
-        }
-        closedir(d);
-        if (nseen > 0)
-            return (int)nseen;
-    }
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n > 0 ? (int)n : 1;
-}
-
 uint64_t now_realtime_ns(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    const uint64_t epoch = 116444736000000000ULL;
+    if (t <= epoch)
+        return 0;
+    return (t - epoch) * 100ULL;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 uint64_t now_monotonic_ns(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq;
+    if (freq.QuadPart == 0)
+        QueryPerformanceFrequency(&freq);
+    if (freq.QuadPart <= 0)
+        return 0;
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    uint64_t q = (uint64_t)(c.QuadPart / freq.QuadPart);
+    uint64_t r = (uint64_t)(c.QuadPart % freq.QuadPart);
+    return q * 1000000000ULL +
+           (r * 1000000000ULL) / (uint64_t)freq.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 bool parse_u64(const char *s, uint64_t *out) {
@@ -256,6 +363,17 @@ bool str_no_upper(const char *s) {
             return false;
     }
     return true;
+}
+
+int fnd_strcasecmp(const char *a, const char *b) {
+    for (;; a++, b++) {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb)
+            return ca - cb;
+        if (ca == 0)
+            return 0;
+    }
 }
 
 int64_t parse_duration_seconds(const char *s, bool *ok) {
@@ -327,6 +445,18 @@ int64_t parse_duration_seconds(const char *s, bool *ok) {
     return total;
 }
 
+static bool parse_fixed_uint(const char **p, int digits, int *out) {
+    int v = 0;
+    for (int i = 0; i < digits; i++) {
+        if (**p < '0' || **p > '9')
+            return false;
+        v = v * 10 + (**p - '0');
+        (*p)++;
+    }
+    *out = v;
+    return true;
+}
+
 bool parse_date_time(const char *s, int64_t *sec, long *nsec) {
     if (!s || !*s)
         return false;
@@ -347,29 +477,92 @@ bool parse_date_time(const char *s, int64_t *sec, long *nsec) {
             *nsec = (long)((d - (double)whole) * 1e9 + 0.5);
         return true;
     }
-    struct tm tm;
-    memset(&tm, 0, sizeof(tm));
-    tm.tm_isdst = -1;
-    const char *formats[] = {
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d",
-        NULL
-    };
-    for (int i = 0; formats[i]; i++) {
-        memset(&tm, 0, sizeof(tm));
-        tm.tm_isdst = -1;
-        char *end = strptime(s, formats[i], &tm);
-        if (end && *end == '\0') {
-            time_t t = mktime(&tm);
-            if (t == (time_t)-1)
+    const char *p = s;
+    int year, mon, day, hour = 0, minute = 0, second = 0;
+    if (!parse_fixed_uint(&p, 4, &year) || *p++ != '-')
+        return false;
+    if (!parse_fixed_uint(&p, 2, &mon) || *p++ != '-')
+        return false;
+    if (!parse_fixed_uint(&p, 2, &day))
+        return false;
+    if (*p == ' ' || *p == 'T') {
+        p++;
+        if (!parse_fixed_uint(&p, 2, &hour) || *p++ != ':')
+            return false;
+        if (!parse_fixed_uint(&p, 2, &minute))
+            return false;
+        if (*p == ':') {
+            p++;
+            if (!parse_fixed_uint(&p, 2, &second))
                 return false;
-            if (sec)
-                *sec = (int64_t)t;
-            return true;
         }
     }
-    return false;
+    if (*p != '\0')
+        return false;
+    if (year < 1900 || mon < 1 || mon > 12 || day < 1 || day > 31 ||
+        hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
+        second < 0 || second > 60)
+        return false;
+    struct tm tm;
+    memset(&tm, 0, sizeof(tm));
+    tm.tm_year = year - 1900;
+    tm.tm_mon = mon - 1;
+    tm.tm_mday = day;
+    tm.tm_hour = hour;
+    tm.tm_min = minute;
+    tm.tm_sec = second;
+    tm.tm_isdst = -1;
+    time_t t = mktime(&tm);
+    if (t == (time_t)-1)
+        return false;
+    if (sec)
+        *sec = (int64_t)t;
+    return true;
+}
+
+struct tm *fnd_localtime_r(time_t t, struct tm *out) {
+#ifdef _WIN32
+    if (localtime_s(out, &t) != 0)
+        return NULL;
+    return out;
+#else
+    return localtime_r(&t, out);
+#endif
+}
+
+bool fnd_get_hostname(char *buf, size_t cap) {
+    if (!buf || cap == 0)
+        return false;
+#ifdef _WIN32
+    DWORD n = (DWORD)(cap > 0xffffffffu ? 0xffffffffu : cap);
+    if (!GetComputerNameA(buf, &n)) {
+        buf[0] = '\0';
+        return false;
+    }
+    buf[n < cap ? n : cap - 1] = '\0';
+    return true;
+#else
+    if (gethostname(buf, cap) != 0) {
+        buf[0] = '\0';
+        return false;
+    }
+    buf[cap - 1] = '\0';
+    return true;
+#endif
+}
+
+void fnd_file_lock(FILE *f) {
+#ifdef _WIN32
+    _lock_file(f);
+#else
+    flockfile(f);
+#endif
+}
+
+void fnd_file_unlock(FILE *f) {
+#ifdef _WIN32
+    _unlock_file(f);
+#else
+    funlockfile(f);
+#endif
 }

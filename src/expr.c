@@ -6,13 +6,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/syscall.h>
-#include <sys/stat.h>
-#include <sys/sysmacros.h>
-#include <pwd.h>
-#include <grp.h>
+#include "plat/user.h"
 #include <time.h>
 #include <stdarg.h>
 
@@ -48,7 +42,7 @@ struct pred *pred_fixed(bool path, const char *literal, bool ci) {
 struct pred *pred_regex(bool path, const char *pattern, bool ci, char **errmsg) {
     struct pred *p = pred_new(path ? PRED_REGEX_PATH : PRED_REGEX_BASENAME);
     if (!regex_init(&p->u.rx, pattern, ci, errmsg)) {
-        free(p);
+        fnd_free(p);
         return NULL;
     }
     return p;
@@ -164,7 +158,7 @@ struct exec_spec *exec_spec_new(bool batch, bool execdir, bool append_if_missing
         if (strstr(argv[i], "{}"))
             s->has_placeholder = true;
     }
-    pthread_mutex_init(&s->lock, NULL);
+    fnd_mutex_init(&s->lock);
     return s;
 }
 
@@ -172,17 +166,17 @@ void exec_spec_free(struct exec_spec *s) {
     if (!s)
         return;
     for (size_t i = 0; i < s->argc; i++)
-        free(s->argv[i]);
-    free(s->argv);
+        fnd_free(s->argv[i]);
+    fnd_free(s->argv);
     for (size_t i = 0; i < s->npending; i++) {
-        free(s->pending[i]);
+        fnd_free(s->pending[i]);
         if (s->pending_dirs)
-            free(s->pending_dirs[i]);
+            fnd_free(s->pending_dirs[i]);
     }
-    free(s->pending);
-    free(s->pending_dirs);
-    pthread_mutex_destroy(&s->lock);
-    free(s);
+    fnd_free(s->pending);
+    fnd_free(s->pending_dirs);
+    fnd_mutex_destroy(&s->lock);
+    fnd_free(s);
 }
 
 void pred_free(struct pred *p) {
@@ -195,7 +189,7 @@ void pred_free(struct pred *p) {
         break;
     case PRED_FIXED_BASENAME:
     case PRED_FIXED_PATH:
-        free(p->u.fixed.lit);
+        fnd_free(p->u.fixed.lit);
         break;
     case PRED_REGEX_BASENAME:
     case PRED_REGEX_PATH:
@@ -203,17 +197,17 @@ void pred_free(struct pred *p) {
         break;
     case PRED_EXT_SET:
         for (size_t i = 0; i < p->u.exts.n; i++)
-            free(p->u.exts.exts[i]);
-        free(p->u.exts.exts);
+            fnd_free(p->u.exts.exts[i]);
+        fnd_free(p->u.exts.exts);
         break;
     case PRED_PRINTF:
-        free(p->u.fmt);
+        fnd_free(p->u.fmt);
         break;
     case PRED_FPRINT:
     case PRED_FPRINT0:
     case PRED_FPRINTF:
-        free(p->u.fout.path);
-        free(p->u.fout.fmt);
+        fnd_free(p->u.fout.path);
+        fnd_free(p->u.fout.fmt);
         break;
     case PRED_EXEC:
         exec_spec_free(p->u.exec);
@@ -221,7 +215,7 @@ void pred_free(struct pred *p) {
     default:
         break;
     }
-    free(p);
+    fnd_free(p);
 }
 
 static int pred_cost(const struct pred *p) {
@@ -325,12 +319,12 @@ static int cmp_expr_cost(const void *a, const void *b) {
 
 struct expr *expr_and(struct expr **kids, size_t n) {
     if (n == 0) {
-        free(kids);
+        fnd_free(kids);
         return expr_pred(pred_true());
     }
     if (n == 1) {
         struct expr *e = kids[0];
-        free(kids);
+        fnd_free(kids);
         return e;
     }
     struct expr *e = xcalloc(1, sizeof(*e));
@@ -351,12 +345,12 @@ struct expr *expr_and(struct expr **kids, size_t n) {
 
 struct expr *expr_or(struct expr **kids, size_t n) {
     if (n == 0) {
-        free(kids);
+        fnd_free(kids);
         return expr_pred(pred_false());
     }
     if (n == 1) {
         struct expr *e = kids[0];
-        free(kids);
+        fnd_free(kids);
         return e;
     }
     struct expr *e = xcalloc(1, sizeof(*e));
@@ -383,9 +377,9 @@ void expr_free(struct expr *e) {
     } else {
         for (size_t i = 0; i < e->nkids; i++)
             expr_free(e->kids[i]);
-        free(e->kids);
+        fnd_free(e->kids);
     }
-    free(e);
+    fnd_free(e);
 }
 
 bool expr_requires_stat(const struct expr *e) {
@@ -438,7 +432,7 @@ bool expr_needs_symlink_target(const struct expr *e) {
     return false;
 }
 
-struct statx *eval_get_stat(struct eval_ctx *ctx) {
+struct fnd_stat *eval_get_stat(struct eval_ctx *ctx) {
     if (ctx->st_valid)
         return ctx->stx;
     if (ctx->st_failed)
@@ -447,11 +441,10 @@ struct statx *eval_get_stat(struct eval_ctx *ctx) {
     if (ctx->stats)
         ctx->stats->statx_sync++;
     if (ctx->use_path_stat) {
-        rc = statx(AT_FDCWD, ctx->fs_path, ctx->stat_flags,
-                   STATX_BASIC_STATS, &ctx->stx_buf);
+        rc = fnd_stat_path(ctx->fs_path, ctx->stat_flags, &ctx->stx_buf);
     } else {
-        rc = statx(ctx->dirfd, ctx->stat_name, ctx->stat_flags,
-                   STATX_BASIC_STATS, &ctx->stx_buf);
+        rc = fnd_stat_at(ctx->dirfd, ctx->stat_name, ctx->stat_flags,
+                         &ctx->stx_buf);
     }
     if (rc < 0) {
         ctx->st_failed = true;
@@ -469,44 +462,22 @@ bool eval_is_empty(struct eval_ctx *ctx, unsigned kind) {
     if (kind != KIND_DIR && kind != KIND_FILE)
         return false;
     if (kind != KIND_DIR) {
-        struct statx *st = eval_get_stat(ctx);
+        struct fnd_stat *st = eval_get_stat(ctx);
         return st && st->stx_size == 0;
     }
-    int fd;
-    if (ctx->dirfd >= 0 && ctx->stat_name)
-        fd = openat(ctx->dirfd, ctx->stat_name,
-                    O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    fnd_handle h;
+    if ((fnd_handle_valid(ctx->dirfd) || ctx->dirfd == FND_AT_FDCWD) &&
+        ctx->stat_name)
+        h = fnd_dir_open_at(ctx->dirfd, ctx->stat_name, true);
     else
-        fd = open(ctx->fs_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0)
+        h = fnd_dir_open(ctx->fs_path, true);
+    if (!fnd_handle_valid(h))
         return false;
-    char buf[4096];
-    bool empty = true;
-    for (;;) {
-        long n = syscall(SYS_getdents64, fd, buf, sizeof(buf));
-        if (n <= 0)
-            break;
-        size_t pos = 0;
-        while (pos < (size_t)n) {
-            struct /*linux_dirent64*/ {
-                uint64_t d_ino;
-                int64_t d_off;
-                unsigned short d_reclen;
-                unsigned char d_type;
-                char d_name[];
-            } *de = (void *)(buf + pos);
-            if (de->d_reclen == 0)
-                break;
-            if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0) {
-                empty = false;
-                goto done;
-            }
-            pos += de->d_reclen;
-        }
-    }
-done:
-    close(fd);
-    return empty;
+    int r = fnd_dir_is_empty(h);
+    fnd_handle_close(h);
+    if (r < 0)
+        return false;
+    return r == 1;
 }
 
 static bool cmp_satisfied(enum cmp_op cmp, int64_t lhs, int64_t rhs) {
@@ -581,7 +552,7 @@ static void fb_printf(struct fbuf *b, const char *fmt, ...) {
     vsnprintf(big, (size_t)n + 1, fmt, ap);
     va_end(ap);
     fb_append(b, big, (size_t)n);
-    free(big);
+    fnd_free(big);
 }
 
 static char kind_char(unsigned kind) {
@@ -598,27 +569,27 @@ static char kind_char(unsigned kind) {
 }
 
 static char mode_type_char(uint32_t mode) {
-    switch (mode & S_IFMT) {
-    case S_IFREG: return '-';
-    case S_IFDIR: return 'd';
-    case S_IFLNK: return 'l';
-    case S_IFIFO: return 'p';
-    case S_IFSOCK: return 's';
-    case S_IFBLK: return 'b';
-    case S_IFCHR: return 'c';
+    switch (mode & FND_S_IFMT) {
+    case FND_S_IFREG: return '-';
+    case FND_S_IFDIR: return 'd';
+    case FND_S_IFLNK: return 'l';
+    case FND_S_IFIFO: return 'p';
+    case FND_S_IFSOCK: return 's';
+    case FND_S_IFBLK: return 'b';
+    case FND_S_IFCHR: return 'c';
     default: return '?';
     }
 }
 
 static char mode_find_char(uint32_t mode) {
-    switch (mode & S_IFMT) {
-    case S_IFREG: return 'f';
-    case S_IFDIR: return 'd';
-    case S_IFLNK: return 'l';
-    case S_IFIFO: return 'p';
-    case S_IFSOCK: return 's';
-    case S_IFBLK: return 'b';
-    case S_IFCHR: return 'c';
+    switch (mode & FND_S_IFMT) {
+    case FND_S_IFREG: return 'f';
+    case FND_S_IFDIR: return 'd';
+    case FND_S_IFLNK: return 'l';
+    case FND_S_IFIFO: return 'p';
+    case FND_S_IFSOCK: return 's';
+    case FND_S_IFBLK: return 'b';
+    case FND_S_IFCHR: return 'c';
     default: return '?';
     }
 }
@@ -635,20 +606,18 @@ static void mode_string(uint32_t mode, char out[11]) {
 }
 
 static void append_user(struct fbuf *b, uint32_t uid) {
-    struct passwd pw, *res = NULL;
-    char buf[16384];
-    if (getpwuid_r((uid_t)uid, &pw, buf, sizeof(buf), &res) == 0 && res) {
-        fb_puts(b, res->pw_name);
+    char buf[256];
+    if (fnd_uid_name(uid, buf, sizeof(buf))) {
+        fb_puts(b, buf);
     } else {
         fb_printf(b, "%u", uid);
     }
 }
 
 static void append_group(struct fbuf *b, uint32_t gid) {
-    struct group gr, *res = NULL;
-    char buf[16384];
-    if (getgrgid_r((gid_t)gid, &gr, buf, sizeof(buf), &res) == 0 && res) {
-        fb_puts(b, res->gr_name);
+    char buf[256];
+    if (fnd_gid_name(gid, buf, sizeof(buf))) {
+        fb_puts(b, buf);
     } else {
         fb_printf(b, "%u", gid);
     }
@@ -715,8 +684,8 @@ static void append_relative_root(struct fbuf *b, const struct eval_ctx *ctx) {
     }
 }
 
-static const struct statx *get_target_stat(struct eval_ctx *ctx,
-                                           struct statx *tmp, bool *ok) {
+static const struct fnd_stat *get_target_stat(struct eval_ctx *ctx,
+                                              struct fnd_stat *tmp, bool *ok) {
     *ok = false;
     if (ctx->kind != KIND_SYMLINK)
         return NULL;
@@ -729,10 +698,11 @@ static const struct statx *get_target_stat(struct eval_ctx *ctx,
     if (ctx->stats)
         ctx->stats->statx_sync++;
     int rc;
-    if (ctx->use_path_stat || ctx->dirfd < 0)
-        rc = statx(AT_FDCWD, ctx->fs_path, 0, STATX_BASIC_STATS, tmp);
+    if (ctx->use_path_stat ||
+        !(fnd_handle_valid(ctx->dirfd) || ctx->dirfd == FND_AT_FDCWD))
+        rc = fnd_stat_path(ctx->fs_path, 0, tmp);
     else
-        rc = statx(ctx->dirfd, ctx->stat_name, 0, STATX_BASIC_STATS, tmp);
+        rc = fnd_stat_at(ctx->dirfd, ctx->stat_name, 0, tmp);
     if (rc == 0) {
         *ok = true;
         return tmp;
@@ -744,11 +714,14 @@ static void append_symlink_target(struct fbuf *b, const struct eval_ctx *ctx) {
     if (ctx->kind != KIND_SYMLINK)
         return;
     char buf[4096];
-    ssize_t n = -1;
-    if (!ctx->use_path_stat && ctx->dirfd >= 0 && ctx->stat_name)
-        n = readlinkat(ctx->dirfd, ctx->stat_name, buf, sizeof(buf) - 1);
+    long n = -1;
+    if (!ctx->use_path_stat &&
+        (fnd_handle_valid(ctx->dirfd) || ctx->dirfd == FND_AT_FDCWD) &&
+        ctx->stat_name)
+        n = fnd_readlink_at(ctx->dirfd, ctx->stat_name, buf, sizeof(buf) - 1);
     else
-        n = readlink(ctx->fs_path, buf, sizeof(buf) - 1);
+        n = fnd_readlink_at(FND_AT_FDCWD, ctx->fs_path, buf,
+                            sizeof(buf) - 1);
     if (n < 0)
         return;
     buf[n] = '\0';
@@ -775,15 +748,15 @@ static void emit_fprint_entry(struct eval_ctx *ctx, const char *file_path,
     fb_append(&b, ctx->path, ctx->path_len);
     fb_putc(&b, term);
     ctx->emit_file(ctx, file_path, b.p, b.n);
-    free(b.p);
+    fnd_free(b.p);
 }
 
 static void format_printf(struct eval_ctx *ctx, const char *fmt) {
     struct fbuf b = {0};
-    struct statx *st = eval_get_stat(ctx);
-    struct statx tstx;
+    struct fnd_stat *st = eval_get_stat(ctx);
+    struct fnd_stat tstx;
     bool target_ok = false;
-    const struct statx *tst = get_target_stat(ctx, &tstx, &target_ok);
+    const struct fnd_stat *tst = get_target_stat(ctx, &tstx, &target_ok);
     const char *f = fmt;
     while (*f) {
         if (*f == '\\') {
@@ -861,14 +834,14 @@ static void format_printf(struct eval_ctx *ctx, const char *fmt) {
             struct fbuf h = {0};
             append_dirname(&h, ctx->path, ctx->path_len);
             append_field(&b, h.p ? h.p : ".", width, left);
-            free(h.p);
+            fnd_free(h.p);
             break;
         }
         case 'P': {
             struct fbuf r = {0};
             append_relative_root(&r, ctx);
             append_field(&b, r.p ? r.p : "", width, left);
-            free(r.p);
+            fnd_free(r.p);
             break;
         }
         case 'H':
@@ -908,14 +881,14 @@ static void format_printf(struct eval_ctx *ctx, const char *fmt) {
             struct fbuf ub = {0};
             append_user(&ub, st ? st->stx_uid : 0);
             append_field(&b, ub.p ? ub.p : "0", width, left);
-            free(ub.p);
+            fnd_free(ub.p);
             break;
         }
         case 'g': {
             struct fbuf gb = {0};
             append_group(&gb, st ? st->stx_gid : 0);
             append_field(&b, gb.p ? gb.p : "0", width, left);
-            free(gb.p);
+            fnd_free(gb.p);
             break;
         }
         case 'U':
@@ -954,7 +927,7 @@ static void format_printf(struct eval_ctx *ctx, const char *fmt) {
             struct fbuf lb = {0};
             append_symlink_target(&lb, ctx);
             append_field(&b, lb.p ? lb.p : "", width, left);
-            free(lb.p);
+            fnd_free(lb.p);
             break;
         }
         case 't': {
@@ -962,7 +935,7 @@ static void format_printf(struct eval_ctx *ctx, const char *fmt) {
                 time_t t = (time_t)st->stx_mtime.tv_sec;
                 char tb[64];
                 struct tm tm;
-                localtime_r(&t, &tm);
+                fnd_localtime_r(t, &tm);
                 strftime(tb, sizeof(tb), "%a %b %e %H:%M:%S %Y", &tm);
                 append_field(&b, tb, width, left);
             }
@@ -987,7 +960,7 @@ static void format_printf(struct eval_ctx *ctx, const char *fmt) {
                 time_t t = (time_t)sec;
                 struct tm tm;
                 char tb[64];
-                localtime_r(&t, &tm);
+                fnd_localtime_r(t, &tm);
                 strftime(tb, sizeof(tb), "%Y-%m-%d+%H:%M:%S", &tm);
                 append_field(&b, tb, width, left);
             } else {
@@ -995,7 +968,7 @@ static void format_printf(struct eval_ctx *ctx, const char *fmt) {
                 time_t t = (time_t)sec;
                 struct tm tm;
                 char tb[128];
-                localtime_r(&t, &tm);
+                fnd_localtime_r(t, &tm);
                 if (strftime(tb, sizeof(tb), f2, &tm) > 0)
                     append_field(&b, tb, width, left);
             }
@@ -1010,19 +983,19 @@ static void format_printf(struct eval_ctx *ctx, const char *fmt) {
 done:
     if (b.n > 0)
         emit_action_bytes(ctx, b.p ? b.p : "", b.n);
-    free(b.p);
+    fnd_free(b.p);
 }
 
 static void format_ls(struct eval_ctx *ctx) {
     struct fbuf b = {0};
-    struct statx *st = eval_get_stat(ctx);
+    struct fnd_stat *st = eval_get_stat(ctx);
     char ms[11];
     mode_string(st ? st->stx_mode : 0, ms);
     char date[64] = "?";
     if (st) {
         time_t t = (time_t)st->stx_mtime.tv_sec;
         struct tm tm;
-        localtime_r(&t, &tm);
+        fnd_localtime_r(t, &tm);
         time_t now = time(NULL);
         if (llabs((long long)now - (long long)t) > 180 * 86400LL)
             strftime(date, sizeof(date), "%b %e  %Y", &tm);
@@ -1040,8 +1013,8 @@ static void format_ls(struct eval_ctx *ctx) {
     append_field(&b, uname.p ? uname.p : "0", 8, true);
     fb_putc(&b, ' ');
     append_field(&b, gname.p ? gname.p : "0", 8, true);
-    free(uname.p);
-    free(gname.p);
+    fnd_free(uname.p);
+    fnd_free(gname.p);
     fb_printf(&b, " %8llu %s %s",
               st ? (unsigned long long)st->stx_size : 0ULL,
               date, ctx->path);
@@ -1052,7 +1025,7 @@ static void format_ls(struct eval_ctx *ctx) {
     fb_putc(&b, '\n');
     if (ctx->emit_raw && b.n > 0)
         ctx->emit_raw(ctx, b.p ? b.p : "", b.n);
-    free(b.p);
+    fnd_free(b.p);
 }
 
 static int cmp_u64(enum cmp_op cmp, uint64_t lhs, uint64_t rhs) {
@@ -1146,7 +1119,7 @@ static bool pred_eval(const struct pred *p, struct eval_ctx *ctx) {
     case PRED_TYPE: {
         const struct pred *pp = p;
         if (pp->u.type.want_exec) {
-            struct statx *st = eval_get_stat(ctx);
+            struct fnd_stat *st = eval_get_stat(ctx);
             if (!st)
                 return false;
             if (ctx->kind != KIND_FILE)
@@ -1169,24 +1142,25 @@ static bool pred_eval(const struct pred *p, struct eval_ctx *ctx) {
     case PRED_SIZE: {
         /* Keep this outside the inner block: `target_used` may point here
            after the block ends and is read below. */
-        struct statx tstx;
-        const struct statx *target_used = NULL;
+        struct fnd_stat tstx;
+        const struct fnd_stat *target_used = NULL;
         if (p->u.size.files_only) {
             if (ctx->kind != KIND_FILE && ctx->kind != KIND_SYMLINK)
                 return false;
             if (ctx->kind == KIND_SYMLINK) {
-                if (ctx->dirfd >= 0 && ctx->stat_name) {
-                    const struct statx *tst = NULL;
+                if ((fnd_handle_valid(ctx->dirfd) ||
+                     ctx->dirfd == FND_AT_FDCWD) && ctx->stat_name) {
+                    const struct fnd_stat *tst = NULL;
                     if (ctx->target_valid) {
                         tst = ctx->target_stx;
                     } else if (!ctx->target_failed) {
                         if (ctx->stats)
                             ctx->stats->statx_sync++;
-                        if (statx(ctx->dirfd, ctx->stat_name, 0,
-                                  STATX_BASIC_STATS, &tstx) == 0)
+                        if (fnd_stat_at(ctx->dirfd, ctx->stat_name, 0,
+                                        &tstx) == 0)
                             tst = &tstx;
                     }
-                    if (!tst || S_ISDIR(tst->stx_mode))
+                    if (!tst || FND_S_ISDIR(tst->stx_mode))
                         return false;
                     target_used = tst;
                 } else {
@@ -1194,8 +1168,8 @@ static bool pred_eval(const struct pred *p, struct eval_ctx *ctx) {
                 }
             }
         }
-        struct statx *owned_st = target_used ? NULL : eval_get_stat(ctx);
-        const struct statx *st = target_used ? target_used : owned_st;
+        struct fnd_stat *owned_st = target_used ? NULL : eval_get_stat(ctx);
+        const struct fnd_stat *st = target_used ? target_used : owned_st;
         if (!st)
             return false;
         uint64_t unit = p->u.size.unit ? p->u.size.unit : 1;
@@ -1204,18 +1178,29 @@ static bool pred_eval(const struct pred *p, struct eval_ctx *ctx) {
             uint64_t units = sz == 0 ? 0 : (sz + unit - 1) / unit;
             return cmp_satisfied(p->u.size.cmp, (int64_t)units, (int64_t)p->u.size.n);
         }
-        __uint128_t threshold = (__uint128_t)p->u.size.n * unit;
+        uint64_t n = p->u.size.n;
+        if (n != 0 && unit > UINT64_MAX / n) {
+            switch (p->u.size.cmp) {
+            case CMP_EQ: return false;
+            case CMP_GT: return false;
+            case CMP_LT: return true;
+            case CMP_LE: return true;
+            case CMP_GE: return false;
+            }
+            return false;
+        }
+        uint64_t threshold = n * unit;
         switch (p->u.size.cmp) {
         case CMP_EQ: return sz == threshold;
-        case CMP_GT: return (__uint128_t)sz > threshold;
-        case CMP_LT: return (__uint128_t)sz < threshold;
-        case CMP_LE: return (__uint128_t)sz <= threshold;
-        case CMP_GE: return (__uint128_t)sz >= threshold;
+        case CMP_GT: return sz > threshold;
+        case CMP_LT: return sz < threshold;
+        case CMP_LE: return sz <= threshold;
+        case CMP_GE: return sz >= threshold;
         }
         return false;
     }
     case PRED_AGE: {
-        struct statx *st = eval_get_stat(ctx);
+        struct fnd_stat *st = eval_get_stat(ctx);
         if (!st)
             return false;
         int64_t mtime = (int64_t)st->stx_mtime.tv_sec;
@@ -1228,7 +1213,7 @@ static bool pred_eval(const struct pred *p, struct eval_ctx *ctx) {
         return cmp_satisfied(p->u.age.cmp, val, p->u.age.value);
     }
     case PRED_PERM: {
-        struct statx *st = eval_get_stat(ctx);
+        struct fnd_stat *st = eval_get_stat(ctx);
         if (!st)
             return false;
         uint32_t actual = st->stx_mode & 07777;
@@ -1244,7 +1229,7 @@ static bool pred_eval(const struct pred *p, struct eval_ctx *ctx) {
         return eval_is_empty(ctx, ctx->kind);
     }
     case PRED_OWNER: {
-        struct statx *st = eval_get_stat(ctx);
+        struct fnd_stat *st = eval_get_stat(ctx);
         if (!st)
             return false;
         if (p->u.owner.uid_ok) {
@@ -1260,10 +1245,10 @@ static bool pred_eval(const struct pred *p, struct eval_ctx *ctx) {
         return true;
     }
     case PRED_TIME_CMP: {
-        struct statx *st = eval_get_stat(ctx);
+        struct fnd_stat *st = eval_get_stat(ctx);
         if (!st)
             return false;
-        struct statx_timestamp ts = st->stx_mtime;
+        struct fnd_timestamp ts = st->stx_mtime;
         if (p->u.timecmp.field == 1)
             ts = st->stx_atime;
         else if (p->u.timecmp.field == 2)
@@ -1273,18 +1258,18 @@ static bool pred_eval(const struct pred *p, struct eval_ctx *ctx) {
                                   p->u.timecmp.sec, p->u.timecmp.nsec);
     }
     case PRED_LINKS: {
-        struct statx *st = eval_get_stat(ctx);
+        struct fnd_stat *st = eval_get_stat(ctx);
         return st && cmp_u64(p->u.num.cmp, (uint64_t)st->stx_nlink, p->u.num.n);
     }
     case PRED_INUM: {
-        struct statx *st = eval_get_stat(ctx);
+        struct fnd_stat *st = eval_get_stat(ctx);
         return st && cmp_u64(p->u.num.cmp, (uint64_t)st->stx_ino, p->u.num.n);
     }
     case PRED_SAMEFILE: {
-        struct statx *st = eval_get_stat(ctx);
+        struct fnd_stat *st = eval_get_stat(ctx);
         if (!st)
             return false;
-        uint64_t dev = (uint64_t)makedev(st->stx_dev_major, st->stx_dev_minor);
+        uint64_t dev = fnd_stat_dev(st);
         return dev == p->u.samefile.dev && (uint64_t)st->stx_ino == p->u.samefile.ino;
     }
     case PRED_PRUNE:
@@ -1418,6 +1403,6 @@ void exclude_list_free(struct exclude_list *el) {
         return;
     for (size_t i = 0; i < el->n; i++)
         glob_free(&el->items[i].glob);
-    free(el->items);
-    free(el);
+    fnd_free(el->items);
+    fnd_free(el);
 }

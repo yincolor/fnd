@@ -7,7 +7,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <pthread.h>
+#include "plat/thread.h"
+#include "plat/fs.h"
 
 enum cmp_op {
     CMP_EQ = 0,
@@ -57,7 +58,7 @@ struct exec_spec {
     bool execdir;
     bool has_placeholder;
     bool append_if_missing;
-    pthread_mutex_t lock;
+    fnd_mutex_t lock;
     char **pending;
     char **pending_dirs;
     size_t npending;
@@ -154,16 +155,16 @@ struct eval_ctx {
     uint32_t depth;
     unsigned kind;
     unsigned char d_type;
-    int dirfd;
+    fnd_handle dirfd;
     const char *stat_name;
     bool use_path_stat;
     bool follow;
     int stat_flags;
-    struct statx stx_buf;
-    struct statx *stx;
+    struct fnd_stat stx_buf;
+    struct fnd_stat *stx;
     bool st_valid;
     bool st_failed;
-    const struct statx *target_stx;
+    const struct fnd_stat *target_stx;
     bool target_valid;
     bool target_failed;
     struct regex_thread *rx;
@@ -234,7 +235,7 @@ bool expr_needs_symlink_target(const struct expr *e);
 bool expr_eval(const struct expr *e, struct eval_ctx *ctx);
 
 /* Lazy stat helper used by predicates. */
-struct statx *eval_get_stat(struct eval_ctx *ctx);
+struct fnd_stat *eval_get_stat(struct eval_ctx *ctx);
 bool eval_is_empty(struct eval_ctx *ctx, unsigned kind);
 
 /* Excludes (-E) */

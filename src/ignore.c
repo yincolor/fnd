@@ -5,10 +5,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#include <strings.h>
+#include "plat/fs.h"
 
 struct rule_vec {
     struct ignore_rule *rules;
@@ -27,11 +24,11 @@ static void rule_vec_push(struct rule_vec *v, struct ignore_rule r) {
 static void rule_vec_free(struct rule_vec *v) {
     for (size_t i = 0; i < v->n; i++)
         glob_free(&v->rules[i].glob);
-    free(v->rules);
+    fnd_free(v->rules);
     memset(v, 0, sizeof(*v));
 }
 
-static char *read_all_fd(int fd, size_t *out_len) {
+static char *read_all_fd(fnd_handle fd, size_t *out_len) {
     size_t cap = 4096;
     size_t len = 0;
     char *buf = xmalloc(cap + 1);
@@ -40,11 +37,11 @@ static char *read_all_fd(int fd, size_t *out_len) {
             cap *= 2;
             buf = xrealloc(buf, cap + 1);
         }
-        ssize_t n = read(fd, buf + len, cap - len);
+        long n = fnd_file_read(fd, buf + len, cap - len);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            free(buf);
+            fnd_free(buf);
             return NULL;
         }
         if (n == 0)
@@ -80,7 +77,7 @@ static void add_pattern(struct rule_vec *v, const char *raw, size_t rawlen,
     }
 
     if (len == 0 || line[0] == '#') {
-        free(line);
+        fnd_free(line);
         return;
     }
 
@@ -93,7 +90,7 @@ static void add_pattern(struct rule_vec *v, const char *raw, size_t rawlen,
         p++;
     }
     if (!*p) {
-        free(line);
+        fnd_free(line);
         return;
     }
 
@@ -104,7 +101,7 @@ static void add_pattern(struct rule_vec *v, const char *raw, size_t rawlen,
         p[--plen] = '\0';
     }
     if (plen == 0) {
-        free(line);
+        fnd_free(line);
         return;
     }
 
@@ -115,7 +112,7 @@ static void add_pattern(struct rule_vec *v, const char *raw, size_t rawlen,
         plen--;
     }
     if (plen == 0) {
-        free(line);
+        fnd_free(line);
         return;
     }
 
@@ -131,7 +128,7 @@ static void add_pattern(struct rule_vec *v, const char *raw, size_t rawlen,
     r.is_global = false;
     glob_init(&r.glob, p, false, match_path);
     rule_vec_push(v, r);
-    free(line);
+    fnd_free(line);
 }
 
 static void parse_ignore_buffer(struct rule_vec *v, const char *buf, size_t len,
@@ -150,29 +147,38 @@ static void parse_ignore_buffer(struct rule_vec *v, const char *buf, size_t len,
 static void load_file_path(struct rule_vec *v, const char *path, bool is_git) {
     if (!path || !*path)
         return;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
+    fnd_handle fd = fnd_file_open(path, FND_OPEN_RDONLY, 0);
+    if (!fnd_handle_valid(fd))
         return;
     size_t len = 0;
     char *buf = read_all_fd(fd, &len);
-    close(fd);
+    fnd_handle_close(fd);
     if (!buf)
         return;
     parse_ignore_buffer(v, buf, len, is_git);
-    free(buf);
+    fnd_free(buf);
 }
 
 static void load_file_abs(struct rule_vec *v, const char *base, const char *name,
                           bool is_git) {
     char *path = path_join(base, name);
     load_file_path(v, path, is_git);
-    free(path);
+    fnd_free(path);
+}
+
+static const char *home_dir_env(void) {
+    const char *home = getenv("HOME");
+#ifdef _WIN32
+    if (!home || !*home)
+        home = getenv("USERPROFILE");
+#endif
+    return home;
 }
 
 static char *expand_tilde(const char *p) {
     if (!p || p[0] != '~')
         return p ? xstrdup(p) : NULL;
-    const char *home = getenv("HOME");
+    const char *home = home_dir_env();
     if (!home)
         return xstrdup(p);
     if (p[1] == '\0')
@@ -197,12 +203,12 @@ static char *trim_inplace(char *s) {
 
 /* Parse a simple git config file for core.excludesFile. */
 static void parse_git_config_file(const char *path, char **out_path) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
+    fnd_handle fd = fnd_file_open(path, FND_OPEN_RDONLY, 0);
+    if (!fnd_handle_valid(fd))
         return;
     size_t len = 0;
     char *buf = read_all_fd(fd, &len);
-    close(fd);
+    fnd_handle_close(fd);
     if (!buf)
         return;
     bool in_core = false;
@@ -217,7 +223,7 @@ static void parse_git_config_file(const char *path, char **out_path) {
             if (end)
                 *end = '\0';
             char *sec = trim_inplace(t + 1);
-            in_core = (strcasecmp(sec, "core") == 0);
+            in_core = (fnd_strcasecmp(sec, "core") == 0);
             continue;
         }
         if (!in_core)
@@ -228,7 +234,7 @@ static void parse_git_config_file(const char *path, char **out_path) {
         *eq = '\0';
         char *key = trim_inplace(t);
         char *val = trim_inplace(eq + 1);
-        if (strcasecmp(key, "excludesFile") != 0)
+        if (fnd_strcasecmp(key, "excludesFile") != 0)
             continue;
         size_t vl = strlen(val);
         if (vl >= 2 && ((val[0] == '"' && val[vl - 1] == '"') ||
@@ -236,10 +242,10 @@ static void parse_git_config_file(const char *path, char **out_path) {
             val[vl - 1] = '\0';
             val++;
         }
-        free(*out_path);
+        fnd_free(*out_path);
         *out_path = expand_tilde(val);
     }
-    free(buf);
+    fnd_free(buf);
 }
 
 static char *find_global_git_ignore(void) {
@@ -248,22 +254,22 @@ static char *find_global_git_ignore(void) {
     if (gitcfg && *gitcfg) {
         parse_git_config_file(gitcfg, &configured);
     } else {
-        const char *home = getenv("HOME");
+        const char *home = home_dir_env();
         const char *xdg = getenv("XDG_CONFIG_HOME");
         if (xdg && *xdg) {
             char *p = path_join(xdg, "git/config");
             parse_git_config_file(p, &configured);
-            free(p);
+            fnd_free(p);
         }
         if (home && *home) {
             char *p = path_join(home, ".gitconfig");
             parse_git_config_file(p, &configured);
-            free(p);
+            fnd_free(p);
         }
     }
     if (configured)
         return configured;
-    const char *home = getenv("HOME");
+    const char *home = home_dir_env();
     const char *xdg = getenv("XDG_CONFIG_HOME");
     if (xdg && *xdg)
         return path_join(xdg, "git/ignore");
@@ -299,18 +305,18 @@ void ignore_set_unref(struct ignore_set *s) {
         struct ignore_set *parent = s->parent;
         for (size_t i = 0; i < s->nrules; i++)
             glob_free(&s->rules[i].glob);
-        free(s->rules);
-        free(s->base);
-        free(s);
+        fnd_free(s->rules);
+        fnd_free(s->base);
+        fnd_free(s);
         s = parent;
     }
 }
 
 static bool path_has_dotgit(const char *base) {
     char *p = path_join(base, ".git");
-    struct stat st;
-    bool ok = lstat(p, &st) == 0;
-    free(p);
+    struct fnd_stat st;
+    bool ok = fnd_stat_at(FND_AT_FDCWD, p, FND_STAT_NOFOLLOW, &st) == 0;
+    fnd_free(p);
     return ok;
 }
 
@@ -322,15 +328,14 @@ static bool detect_git_ancestors(const char *base, char ***ancestors_out,
     char **anc = xmalloc(cap * sizeof(char *));
     char *cur = xstrdup(base);
     bool in_git = path_has_dotgit(cur);
-    for (;;) {
-        size_t l = strlen(cur);
-        if (l <= 1)
-            break;
+    while (!path_is_root(cur)) {
         char *slash = strrchr(cur, '/');
         if (!slash)
             break;
         if (slash == cur)
             cur[1] = '\0';
+        else if (slash == cur + 2 && cur[1] == ':')
+            slash[1] = '\0';
         else
             *slash = '\0';
         if (n == cap) {
@@ -340,8 +345,10 @@ static bool detect_git_ancestors(const char *base, char ***ancestors_out,
         anc[n++] = xstrdup(cur);
         if (path_has_dotgit(cur))
             in_git = true;
+        if (path_is_root(cur))
+            break;
     }
-    free(cur);
+    fnd_free(cur);
     *ancestors_out = anc;
     *nanc_out = n; /* deepest first */
     return in_git;
@@ -366,14 +373,14 @@ struct ignore_set *ignore_set_prepare_root(const char *root_abs,
             load_file_path(&low, global, true);
             for (size_t i = before; i < low.n; i++)
                 low.rules[i].is_global = true;
-            free(global);
+            fnd_free(global);
         }
     }
     for (size_t i = 0; i < cfg->n_ignore_files; i++) {
         char *p = expand_tilde(cfg->ignore_files[i]);
         if (p) {
             load_file_path(&low, p, false);
-            free(p);
+            fnd_free(p);
         }
     }
     if (low.n > 0)
@@ -408,36 +415,35 @@ struct ignore_set *ignore_set_prepare_root(const char *root_abs,
         }
     }
     for (size_t i = 0; i < nanc; i++)
-        free(anc[i]);
-    free(anc);
+        fnd_free(anc[i]);
+    fnd_free(anc);
     return chain;
 }
 
 struct ignore_set *ignore_set_enter_mask(struct ignore_set *parent,
-                                         const char *dir_abs, int dirfd,
+                                         const char *dir_abs, fnd_handle dirfd,
                                          bool *in_git_repo,
                                          const struct ignore_config *cfg,
                                          unsigned present_mask) {
-    int fd_gitignore = (present_mask & IGN_PRESENT_GITIGNORE)
-        ? openat(dirfd, ".gitignore", O_RDONLY | O_CLOEXEC) : -1;
-    int fd_ignore = (present_mask & IGN_PRESENT_IGNORE)
-        ? openat(dirfd, ".ignore", O_RDONLY | O_CLOEXEC) : -1;
-    int fd_fdignore = (present_mask & IGN_PRESENT_FDIGNORE)
-        ? openat(dirfd, ".fdignore", O_RDONLY | O_CLOEXEC) : -1;
+    fnd_handle fd_gitignore = (present_mask & IGN_PRESENT_GITIGNORE)
+        ? fnd_file_open_at(dirfd, ".gitignore", FND_OPEN_RDONLY, 0)
+        : FND_INVALID_HANDLE;
+    fnd_handle fd_ignore = (present_mask & IGN_PRESENT_IGNORE)
+        ? fnd_file_open_at(dirfd, ".ignore", FND_OPEN_RDONLY, 0)
+        : FND_INVALID_HANDLE;
+    fnd_handle fd_fdignore = (present_mask & IGN_PRESENT_FDIGNORE)
+        ? fnd_file_open_at(dirfd, ".fdignore", FND_OPEN_RDONLY, 0)
+        : FND_INVALID_HANDLE;
 
     bool has_git_dir = false;
     /* Check for .git when it could matter. A complete directory scan that did
        not contain .git can skip the fstatat entirely. */
     bool probe_git = false;
-    if (present_mask & IGN_PRESENT_GIT) {
-        if (present_mask != IGN_PRESENT_ALL || parent == NULL ||
-            fd_gitignore >= 0 || fd_ignore >= 0 || fd_fdignore >= 0 ||
-            (cfg->require_git && *in_git_repo))
-            probe_git = true;
-    }
+    if (present_mask & IGN_PRESENT_GIT)
+        probe_git = true;
     if (probe_git) {
-        struct stat st;
-        if (fstatat(dirfd, ".git", &st, AT_SYMLINK_NOFOLLOW) == 0)
+        struct fnd_stat st;
+        if (fnd_stat_at(dirfd, ".git", FND_STAT_NOFOLLOW, &st) == 0)
             has_git_dir = true;
     }
     if (has_git_dir)
@@ -447,47 +453,48 @@ struct ignore_set *ignore_set_enter_mask(struct ignore_set *parent,
     bool allow_git = !cfg->require_git || *in_git_repo;
 
     if (has_git_dir) {
-        int fd = openat(dirfd, ".git/info/exclude", O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
+        fnd_handle fd = fnd_file_open_at(dirfd, ".git/info/exclude",
+                                         FND_OPEN_RDONLY, 0);
+        if (fnd_handle_valid(fd)) {
             size_t len = 0;
             char *buf = read_all_fd(fd, &len);
-            close(fd);
+            fnd_handle_close(fd);
             if (buf) {
                 parse_ignore_buffer(&v, buf, len, true);
-                free(buf);
+                fnd_free(buf);
             }
         }
     }
-    if (allow_git && fd_gitignore >= 0) {
+    if (allow_git && fnd_handle_valid(fd_gitignore)) {
         size_t len = 0;
         char *buf = read_all_fd(fd_gitignore, &len);
         if (buf) {
             parse_ignore_buffer(&v, buf, len, true);
-            free(buf);
+            fnd_free(buf);
         }
     }
-    if (fd_ignore >= 0) {
+    if (fnd_handle_valid(fd_ignore)) {
         size_t len = 0;
         char *buf = read_all_fd(fd_ignore, &len);
         if (buf) {
             parse_ignore_buffer(&v, buf, len, false);
-            free(buf);
+            fnd_free(buf);
         }
     }
-    if (fd_fdignore >= 0) {
+    if (fnd_handle_valid(fd_fdignore)) {
         size_t len = 0;
         char *buf = read_all_fd(fd_fdignore, &len);
         if (buf) {
             parse_ignore_buffer(&v, buf, len, false);
-            free(buf);
+            fnd_free(buf);
         }
     }
-    if (fd_gitignore >= 0)
-        close(fd_gitignore);
-    if (fd_ignore >= 0)
-        close(fd_ignore);
-    if (fd_fdignore >= 0)
-        close(fd_fdignore);
+    if (fnd_handle_valid(fd_gitignore))
+        fnd_handle_close(fd_gitignore);
+    if (fnd_handle_valid(fd_ignore))
+        fnd_handle_close(fd_ignore);
+    if (fnd_handle_valid(fd_fdignore))
+        fnd_handle_close(fd_fdignore);
 
     bool boundary = cfg->require_git && has_git_dir;
     if (v.n == 0 && !boundary) {
@@ -500,7 +507,7 @@ struct ignore_set *ignore_set_enter_mask(struct ignore_set *parent,
 }
 
 struct ignore_set *ignore_set_enter(struct ignore_set *parent,
-                                    const char *dir_abs, int dirfd,
+                                    const char *dir_abs, fnd_handle dirfd,
                                     bool *in_git_repo,
                                     const struct ignore_config *cfg) {
     return ignore_set_enter_mask(parent, dir_abs, dirfd, in_git_repo, cfg,
@@ -516,8 +523,11 @@ bool ignore_is_ignored(const struct ignore_set *set, const char *fs_path,
     for (const struct ignore_set *s = set; s; s = s->parent) {
         const char *rel = NULL;
         size_t blen = strlen(s->base);
-        if (blen == 1 && s->base[0] == '/') {
-            rel = (fs_path[0] == '/') ? fs_path + 1 : fs_path;
+        if (blen > 0 && s->base[blen - 1] == '/') {
+            if (flen >= blen && strncmp(fs_path, s->base, blen) == 0)
+                rel = fs_path + blen;
+            else
+                continue;
         } else if (flen > blen && strncmp(fs_path, s->base, blen) == 0 &&
                    fs_path[blen] == '/') {
             rel = fs_path + blen + 1;

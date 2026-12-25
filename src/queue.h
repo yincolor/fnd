@@ -17,7 +17,7 @@ struct work_item {
     struct ignore_set *ignore;
     bool in_git_repo;
     struct id_node *chain;
-    int dirfd;
+    fnd_handle dirfd;
     uint64_t root_dev;
     bool root_dev_set;
     uint32_t shard_count;

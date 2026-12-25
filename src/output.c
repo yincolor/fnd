@@ -1,11 +1,11 @@
 #include "output.h"
 #include "util.h"
+#include "plat/fs.h"
+#include "plat/thread.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 #include <errno.h>
-#include <sys/stat.h>
 
 #define OUT_BUF_CAP (256 * 1024)
 
@@ -87,7 +87,7 @@ static char *normalize_sgr(const char *val) {
     APPEND_TOK(rest, nr);
     #undef APPEND_TOK
     out[pos] = '\0';
-    free(copy);
+    fnd_free(copy);
     return out;
 }
 
@@ -125,16 +125,15 @@ static void init_styles(struct output_state *st) {
         int slot = slot_for_key(tok);
         if (slot < 0)
             continue;
-        free(st->styles[slot]);
+        fnd_free(st->styles[slot]);
         st->styles[slot] = normalize_sgr(eq + 1);
     }
-    free(copy);
+    fnd_free(copy);
 }
 
 void output_init(struct output_state *st, const struct options *opt) {
     memset(st, 0, sizeof(*st));
-    st->fd = STDOUT_FILENO;
-    pthread_mutex_init(&st->lock, NULL);
+    fnd_mutex_init(&st->lock);
     atomic_init(&st->pipe_error, false);
     st->stop_flag = NULL;
     st->print0 = opt->print0;
@@ -143,15 +142,15 @@ void output_init(struct output_state *st, const struct options *opt) {
     else if (opt->color_mode == 2)
         st->color = false;
     else
-        st->color = isatty(STDOUT_FILENO) && !opt->print0;
+        st->color = fnd_stdout_is_tty() && !opt->print0;
     if (st->color)
         init_styles(st);
 }
 
 void output_destroy(struct output_state *st) {
     for (int i = 0; i < FND_COLOR_SLOTS; i++)
-        free(st->styles[i]);
-    pthread_mutex_destroy(&st->lock);
+        fnd_free(st->styles[i]);
+    fnd_mutex_destroy(&st->lock);
 }
 
 void out_buf_init(struct out_buf *b) {
@@ -161,15 +160,15 @@ void out_buf_init(struct out_buf *b) {
 }
 
 void out_buf_free(struct out_buf *b) {
-    free(b->data);
+    fnd_free(b->data);
     b->data = NULL;
     b->len = b->cap = 0;
 }
 
-static void write_all(int fd, const char *p, size_t n,
+static void write_all(const char *p, size_t n,
                       struct output_state *st) {
     while (n > 0) {
-        ssize_t w = write(fd, p, n);
+        long w = fnd_stdout_write(p, n);
         if (w < 0) {
             if (errno == EINTR)
                 continue;
@@ -190,9 +189,9 @@ static void write_all(int fd, const char *p, size_t n,
 void out_buf_flush(struct out_buf *b, struct output_state *st) {
     if (b->len == 0)
         return;
-    pthread_mutex_lock(&st->lock);
-    write_all(st->fd, b->data, b->len, st);
-    pthread_mutex_unlock(&st->lock);
+    fnd_mutex_lock(&st->lock);
+    write_all(b->data, b->len, st);
+    fnd_mutex_unlock(&st->lock);
     b->len = 0;
 }
 
