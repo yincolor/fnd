@@ -142,7 +142,9 @@ int physical_cores(void) {
     unsigned char *buf = fnd_malloc(len);
     if (!buf)
         return available_cpus();
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, buf, &len)) {
+    if (!GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
         fnd_free(buf);
         return available_cpus();
     }

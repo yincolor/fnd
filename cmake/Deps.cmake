@@ -25,16 +25,16 @@ if(MSVC)
   endif()
 
   # <stdatomic.h> is mandatory: the traversal engine relies on C11 atomics.
-  set(_fnd_atomic_flags "/std:c11")
-  set(CMAKE_REQUIRED_FLAGS "${_fnd_atomic_flags}")
+  set(_fnd_atomic_opts /std:c11)
+  set(CMAKE_REQUIRED_FLAGS "/std:c11")
   check_c_source_compiles([=[
     #include <stdatomic.h>
     _Atomic int x;
     int main(void) { atomic_store(&x, 1); return atomic_load(&x) - 1; }
   ]=] FND_MSVC_HAS_C11_ATOMICS)
   if(NOT FND_MSVC_HAS_C11_ATOMICS)
-    set(_fnd_atomic_flags "/std:c11 /experimental:c11atomics")
-    set(CMAKE_REQUIRED_FLAGS "${_fnd_atomic_flags}")
+    set(_fnd_atomic_opts /std:c11 /experimental:c11atomics)
+    set(CMAKE_REQUIRED_FLAGS "/std:c11 /experimental:c11atomics")
     check_c_source_compiles([=[
       #include <stdatomic.h>
       _Atomic int x;
@@ -52,7 +52,7 @@ if(MSVC)
       "support.")
   endif()
 
-  list(APPEND FND_DEP_COMPILE_OPTIONS ${_fnd_atomic_flags} /utf-8 /W3)
+  list(APPEND FND_DEP_COMPILE_OPTIONS ${_fnd_atomic_opts} /utf-8 /W3)
   list(APPEND FND_DEP_COMPILE_DEFS
     _CRT_SECURE_NO_WARNINGS
     _CRT_NONSTDC_NO_DEPRECATE
