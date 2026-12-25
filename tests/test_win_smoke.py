@@ -59,6 +59,8 @@ def main():
             f.write(b"world!")
         with open(os.path.join(uni_dir, "文件.txt"), "wb") as f:
             f.write(b"unicode")
+        # Create a minimal git repo marker so .gitignore rules are active.
+        os.makedirs(os.path.join(root, ".git"))
         with open(os.path.join(root, ".gitignore"), "wb") as f:
             f.write(b"*.log\n")
         with open(os.path.join(root, "ignored.log"), "wb") as f:
@@ -69,11 +71,17 @@ def main():
 
         r = run(fnd, ["--mode=fd", "--no-ignore", "."], root)
         out = lines(r)
-        check("fd list", r.returncode == 0 and "a.txt" in out and "b.log" in out and "sub/b.log" in out and any("文件.txt" in x for x in out), r.stderr.decode("utf-8", "replace"))
+        detail = f"rc={r.returncode} out={out!r} err={r.stderr.decode('utf-8', 'replace')!r}"
+        check("fd list",
+              r.returncode == 0 and "a.txt" in out and "sub/b.log" in out
+              and any("文件.txt" in x for x in out), detail)
 
         r = run(fnd, ["--mode=fd", "."], root)
         out = lines(r)
-        check("fd ignore", r.returncode == 0 and not any(x.endswith(".log") for x in out), r.stderr.decode("utf-8", "replace"))
+        detail = f"rc={r.returncode} out={out!r} err={r.stderr.decode('utf-8', 'replace')!r}"
+        check("fd ignore",
+              r.returncode == 0 and "a.txt" in out
+              and not any(x.endswith(".log") for x in out), detail)
 
         r = run(fnd, ["--mode=find", ".", "-type", "f", "-name", "*.txt"], root)
         out = lines(r)
