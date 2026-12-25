@@ -38,7 +38,7 @@ ctest --test-dir build --output-on-failure
 构建（Windows / MSVC，x64）：
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel
 .\build\Release\fnd.exe --version
 ```

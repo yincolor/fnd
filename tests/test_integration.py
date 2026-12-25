@@ -1158,7 +1158,8 @@ def main():
                 print(f"note: fd reference disabled ({FD}: {e})", flush=True)
                 FD = None
             else:
-                if fv.returncode != 0 or b"fd " not in fv.stdout:
+                if fv.returncode != 0 or not (
+                        b"fd " in fv.stdout or b"fdfind " in fv.stdout):
                     if FD_EXPLICIT:
                         report(False, "required:fd_runs",
                                f"rc={fv.returncode} out={fv.stdout[:200]!r} "
